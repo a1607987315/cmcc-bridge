@@ -54,6 +54,7 @@ if _BRIDGE_LOG_FILE:
 # 收集最近日志给状态网页显示（同时照常输出到控制台 / docker logs）
 LOG_LINES = collections.deque(maxlen=1000)
 _log_lock = threading.Lock()
+_AUTH_NOTICE_TAG = "[状态页登录]"   # 管理页账号/密码提示只进控制台与本地日志，不进网页日志
 
 
 class _LogTee:
@@ -70,6 +71,8 @@ class _LogTee:
                     line = line.rstrip("\r")
                     # 状态页日志每行加时间戳，方便排查；已自带 yyyy-mm-dd 的行（onvif 等）不重复加
                     has_date = len(line) > 10 and line[:4].isdigit() and line[4] == "-" and line[7] == "-"
+                    if line.startswith(_AUTH_NOTICE_TAG):
+                        continue
                     if line and not has_date:
                         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line}"
                     LOG_LINES.append(line)
@@ -128,6 +131,7 @@ from ptz import PTZController
 import onvif
 import onvif.rtsp_relay as relay_mod
 from webui import start_web_server_thread
+from webauth import WebAuth
 
 
 def local_ip():
@@ -562,16 +566,40 @@ class CameraWorker:
 
 
 def _sync_workers():
-    """重新登录后，把 workers 里的摄像头对象换成最新登录返回的（新 jwtoken）。"""
+    """重新登录后，让 workers 与最新摄像头列表完全一致。
+
+    旧版只按 mac_id 更新 jwtoken，已不在账号下 / 设备被替换的旧 worker 会一直留着，
+    新设备又按新索引补启，结果出现「账号只有 3 台却跑 4 个 worker」、两个 worker
+    抢同一个 RTSP 路径（互相顶掉 ffmpeg、code=224）的问题。这里改为：
+      - mac_id 仍在、索引未变：只换 cam 对象（保留 RTSP 路径/ONVIF 端口，地址不变）；
+      - 已不在账号下 或 索引变了：停掉旧 worker 并移除，交给 _start_streaming 按新列表重建；
+        索引变了必须重建，因为 RTSP 路径和 ONVIF 端口是按 index 分配的。
+    """
     if not cameras:
         return
-    by_mac = {c.mac_id: c for c in cameras}
+    selected = select_cameras(cameras)
+    by_mac = {mac: (idx, cam) for idx, cam in selected}
+    stale = []
     for w in list(workers):
-        new_cam = by_mac.get(w.cam.mac_id)
-        if new_cam is not None:
-            w.set_cam(new_cam)
+        hit = by_mac.get(w.cam.mac_id)
+        if hit is None:
+            stale.append(w)
+            print(f"⚠ 摄像头 {w.cam.mac_name} ({w.cam.mac_id}) 已不在账号下，停止旧 worker")
+        elif hit[0] != w.index:
+            stale.append(w)
+            print(f"⚠ 摄像头 {w.cam.mac_name} ({w.cam.mac_id}) 索引 {w.index}→{hit[0]}，"
+                  f"重建以更新 RTSP 路径 / ONVIF 端口")
         else:
-            print(f"⚠ 摄像头 {w.cam.mac_name} ({w.cam.mac_id}) 已不在账号下，保留旧配置继续运行")
+            w.set_cam(hit[1])
+    if stale:
+        with _stream_lock:
+            for w in stale:
+                if w in workers:
+                    workers.remove(w)
+        for w in stale:
+            w.stop()
+        # 立即按最新列表补启新设备（含索引变化被重建的），避免新摄像头一直空着
+        threading.Thread(target=_start_streaming, daemon=True).start()
 
 
 def do_login(record=True):
@@ -1077,11 +1105,23 @@ def _web_logout():
 
 
 if WEB_ENABLED:
+    WEB_AUTH = WebAuth(
+        password_file=os.getenv("BRIDGE_WEB_PASSWORD_FILE") or os.path.join(RUN_DIR, "web_password.txt"),
+        session_hours=os.getenv("BRIDGE_WEB_SESSION_HOURS", "12"),
+        enabled=os.getenv("BRIDGE_WEB_AUTH", "1") != "0",
+    )
     try:
         start_web_server_thread(
             "0.0.0.0", WEB_PORT, _web_state, lambda: list(LOG_LINES),
             display_host=HOST_IP, login_handler=_web_login, logout_handler=_web_logout,
+            web_auth=WEB_AUTH,
         )
+        if WEB_AUTH.enabled:
+            print(f"{_AUTH_NOTICE_TAG} 账号: {WEB_AUTH.user}（密码来源: {WEB_AUTH.password_source}）")
+            if WEB_AUTH.generated_password:
+                print(f"{_AUTH_NOTICE_TAG} 首次登录密码: {WEB_AUTH.generated_password}")
+            else:
+                print(f"{_AUTH_NOTICE_TAG} 密码: 已在 .env / 密码文件中设置（不打印明文）")
     except Exception as e:
         print(f"状态页启动失败（不影响桥接）: {e}")
 

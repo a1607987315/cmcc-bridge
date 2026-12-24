@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Phone = "",
     [string]$Password = "",
     [string]$ProjectDir = "",
@@ -331,6 +331,9 @@ if (-not $env:BRIDGE_FFMPEG_PRESET) { $env:BRIDGE_FFMPEG_PRESET = "veryfast" }
 if (-not $env:BRIDGE_FFMPEG_FPS) { $env:BRIDGE_FFMPEG_FPS = "0" }
 if (-not $env:BRIDGE_AUDIO) { $env:BRIDGE_AUDIO = "aac" }
 if (-not $env:BRIDGE_WATCHDOG_NO_FRAME_SEC) { $env:BRIDGE_WATCHDOG_NO_FRAME_SEC = "30" }
+# 状态页访问登录：可用 BRIDGE_WEB_USER / BRIDGE_WEB_PASSWORD 覆盖；
+# 密码留空时首次启动自动生成并保存到 windows\runtime\web_password.txt
+if (-not $env:BRIDGE_WEB_PASSWORD_FILE) { $env:BRIDGE_WEB_PASSWORD_FILE = Join-Path $runtimeDir "web_password.txt" }
 $env:BRIDGE_LOG_FILE = Join-Path $runtimeDir "bridge-console.log"
 $bridgeScript = Join-Path $sharedRoot "bridge.py"
 

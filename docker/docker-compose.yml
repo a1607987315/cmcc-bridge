@@ -40,6 +40,14 @@ services:
       BRIDGE_WEBRTC_PORT: ${BRIDGE_WEBRTC_PORT:-8889}
       # 状态网页端口：http://飞牛IP:9080/
       BRIDGE_WEB_PORT: ${BRIDGE_WEB_PORT:-9080}
+      # 状态页访问鉴权（默认开启；BRIDGE_WEB_AUTH=0 可关闭，不建议）
+      BRIDGE_WEB_AUTH: ${BRIDGE_WEB_AUTH:-1}
+      # 管理页登录账号/密码：密码留空时首次启动自动生成并保存到 ./data/web_password.txt
+      BRIDGE_WEB_USER: ${BRIDGE_WEB_USER:-admin}
+      BRIDGE_WEB_PASSWORD: ${BRIDGE_WEB_PASSWORD:-}
+      BRIDGE_WEB_PASSWORD_FILE: ${BRIDGE_WEB_PASSWORD_FILE:-/app/data/web_password.txt}
+      # 登录会话有效期（小时，默认 12）
+      BRIDGE_WEB_SESSION_HOURS: ${BRIDGE_WEB_SESSION_HOURS:-12}
       # token 缓存文件（放在上面挂载的 data 目录里，重启不丢）
       CMCC_TOKEN_CACHE: /app/data/token_cache.json
       # 可选调优（一般不用改）：ffmpeg 编码线程数（默认 2，省内存可设 1）
@@ -57,6 +65,18 @@ services:
       BRIDGE_VIDEO_MODE: ${BRIDGE_VIDEO_MODE:-transcode}
       # 转码限帧（默认 0=不限，与旧版一致；出画后可设 15 省 CPU）
       BRIDGE_FFMPEG_FPS: ${BRIDGE_FFMPEG_FPS:-0}
+      # 关键帧间隔（默认 30，与旧版一致；15fps 下设 15 可让每 1 秒一个 IDR，
+      # 缩短 EasyNVR/监控墙接入时的首帧等待，代价是码率略高）
+      BRIDGE_FFMPEG_GOP: ${BRIDGE_FFMPEG_GOP:-30}
+      # 码率控制（默认 crf 20 / maxrate 6M / bufsize 12M，与旧版一致）。
+      # 老盒子 UDP 接收缓冲小，码率太高会每秒溢出丢包→丢参考帧只剩关键帧；
+      # 出画卡可设 CRF=28、MAXRATE=1200k、BUFSIZE=2400k 压低包量
+      BRIDGE_FFMPEG_CRF: ${BRIDGE_FFMPEG_CRF:-20}
+      BRIDGE_FFMPEG_MAXRATE: ${BRIDGE_FFMPEG_MAXRATE:-6M}
+      BRIDGE_FFMPEG_BUFSIZE: ${BRIDGE_FFMPEG_BUFSIZE:-12M}
+      # 额外 x264 参数（默认空）。zerolatency+多线程会切成 2 slices/帧，老盒子硬解
+      # 可能只出关键帧/1fps，可设 slices=1:sliced-threads=0
+      BRIDGE_FFMPEG_X264_PARAMS: ${BRIDGE_FFMPEG_X264_PARAMS:-}
       # 音频：默认 aac 重编码（旧版）；copy=直通、off=丢弃（出画后逐项开）
       BRIDGE_AUDIO: ${BRIDGE_AUDIO:-aac}
       # 无帧看门狗秒数：ffmpeg 进程在但超过此秒数无新帧就 kill 自动重取流

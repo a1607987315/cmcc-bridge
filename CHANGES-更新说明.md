@@ -189,3 +189,28 @@
    发回（已脱敏，可直接发）。
 3. 出画稳定后想省 CPU，再逐项打开上面的 opt-in 开关，每开一项
    观察几分钟最近帧和 CPU。
+
+## 2026-12-22 本地新增：状态页访问登录
+
+解决的问题：原先直接访问 `http://IP:9080/` 就能看到摄像头地址、token 状态和日志。
+
+改动：
+- 新增 `shared/cmcc-onvif-adapter-master/webauth.py`：独立鉴权模块（凭据解析、
+  HttpOnly Cookie 会话、滑动续期、按 IP 失败限流），纯标准库可离线单测。
+- `webui.py`：鉴权在 `_authed()` 一处判定；未登录访问 `/` 只返回登录页，
+  `/api/status`、`/api/login`、`/api/logout` 返回 401；`/healthz` 保持开放且不含业务信息。
+  管理页登录/登出独立为 `/api/auth/login`、`/api/auth/logout`，与「和家亲账号登录」彻底分开。
+- `bridge.py`：启动时构造 `WebAuth` 并注入状态页服务，密码来源打印在日志中
+  （用户自设密码不打印明文）。
+- `docker-compose.yml` / `.env.example` / `windows/core/start.ps1`：透传
+  `BRIDGE_WEB_USER / BRIDGE_WEB_PASSWORD / BRIDGE_WEB_PASSWORD_FILE /
+  BRIDGE_WEB_SESSION_HOURS / BRIDGE_WEB_AUTH`。
+
+默认行为与用法：
+- 默认开启鉴权；账号 `admin`，密码取 `BRIDGE_WEB_PASSWORD`，留空则首次启动
+  自动生成 16 位随机密码并持久化到 `docker/data/web_password.txt`（Windows 为
+  `windows\runtime\web_password.txt`），启动日志会打印首次密码，重启沿用。
+- 会话默认 12 小时、请求滑动续期；同一 IP 连续 5 次密码错误锁定 1 分钟。
+- `BRIDGE_WEB_AUTH=0` 可关闭鉴权恢复旧行为（不推荐）。
+- 部署到飞牛：`docker/.env` 里加 `BRIDGE_WEB_PASSWORD=你的密码` 后
+  `docker compose up -d --build`，然后访问 9080 登录。

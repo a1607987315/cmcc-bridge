@@ -18,8 +18,9 @@ copy/转码先用 ffprobe 打开同一 FLV 地址探测，ffmpeg 再打开时云
   rw_timeout/不限帧），先保证能出画；看门狗只靠 stderr 解析+kill，
   不改命令。
 - 省 CPU 全部改 opt-in：BRIDGE_FFMPEG_PRESET=ultrafast、
-  BRIDGE_FFMPEG_FPS=15、BRIDGE_AUDIO=copy/off、
-  BRIDGE_VIDEO_MODE=copy（强制直通，不探测）、
+  BRIDGE_FFMPEG_FPS=15、BRIDGE_FFMPEG_GOP=15（关键帧间隔，默认 30）、
+  BRIDGE_FFMPEG_CRF=28 / BRIDGE_FFMPEG_MAXRATE=1200k / BRIDGE_FFMPEG_BUFSIZE=2400k（压码率减包量）、
+  BRIDGE_AUDIO=copy/off、BRIDGE_VIDEO_MODE=copy（强制直通，不探测）、
   BRIDGE_FFMPEG_RW_TIMEOUT_US=15000000，逐项开、逐项验证。
   BRIDGE_VIDEO_MODE=auto 等同 transcode（不再自动探测）。
   真要探测必须显式 BRIDGE_PROBE_SOURCE=1（自担地址被占用的风险）。
@@ -367,12 +368,30 @@ class RTSPRelay:
         # 限帧/音频直通默认关（旧版行为），opt-in：BRIDGE_FFMPEG_FPS=15、
         # BRIDGE_AUDIO=copy/off；auto 等同 aac 重编码（不再探测源音频）
         fps = _env_float("BRIDGE_FFMPEG_FPS", 0)
+        # 关键帧间隔（默认 30，与旧版一致）。老盒子/监控墙接入时等 IDR 出画，
+        # 可设 BRIDGE_FFMPEG_GOP=15 让 15fps 下每 1 秒一个关键帧，缩短首帧等待。
+        try:
+            gop = max(1, int(os.getenv("BRIDGE_FFMPEG_GOP", "30") or "30"))
+        except ValueError:
+            gop = 30
+        # 码率控制（默认 crf 20 / maxrate 6M / bufsize 12M，与旧版一致）。
+        # 老盒子 UDP 接收缓冲小，码率包量太大会每秒溢出丢包→丢参考帧只剩关键帧，
+        # 可设 BRIDGE_FFMPEG_CRF=28、BRIDGE_FFMPEG_MAXRATE=1200k、BUFSIZE=2400k。
+        crf = os.getenv("BRIDGE_FFMPEG_CRF", "20") or "20"
+        maxrate = os.getenv("BRIDGE_FFMPEG_MAXRATE", "6M") or "6M"
+        bufsize = os.getenv("BRIDGE_FFMPEG_BUFSIZE", "12M") or "12M"
+        # 额外 x264 参数（默认空）。-tune zerolatency + 多线程会按线程数切 slice（2 slices/帧），
+        # 某些老盒子硬解（全志 cedarc）只解关键帧/1fps，可设 slices=1:sliced-threads=0。
+        x264_params = (os.getenv("BRIDGE_FFMPEG_X264_PARAMS", "") or "").strip()
         audio_mode = (os.getenv("BRIDGE_AUDIO", "aac") or "aac").strip().lower()
         if audio_mode == "auto":
             audio_mode = "aac"
         if self._safe_mode:
             # 回退旧版逐字参数：关掉全部 opt-in 优化项
             fps = 0
+            gop = 30
+            crf, maxrate, bufsize = "20", "6M", "12M"
+            x264_params = ""
             audio_mode = "aac"
             preset = "veryfast"
 
@@ -412,9 +431,12 @@ class RTSPRelay:
                 cmd += ["-vf", ",".join(vf)]
             cmd += ["-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
                     "-threads", threads,
-                    "-crf", "20", "-maxrate", "6M", "-bufsize", "12M",
+                    "-crf", crf, "-maxrate", maxrate, "-bufsize", bufsize,
                     "-pix_fmt", "yuv420p",
-                    "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-bf", "0"]
+                    "-g", str(gop), "-keyint_min", str(gop),
+                    "-sc_threshold", "0", "-bf", "0"]
+            if x264_params:
+                cmd += ["-x264-params", x264_params]
         if audio_mode == "off":
             cmd += ["-an"]
         elif audio_mode == "copy":

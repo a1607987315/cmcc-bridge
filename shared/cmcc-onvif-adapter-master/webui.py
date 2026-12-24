@@ -6,6 +6,73 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from webauth import COOKIE_NAME, WebAuth
+
+_LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · CMCC 摄像头桥接</title>
+<style>
+  :root { --bg:#f4f6f9; --card:#fff; --text:#1f2937; --muted:#6b7280; --line:#e5e7eb;
+          --blue:#2563eb; --red:#dc2626; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111827; --card:#1f2937; --text:#f3f4f6; --muted:#9ca3af; --line:#374151; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px;
+         background:var(--bg); color:var(--text);
+         font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }
+  .card { width:100%; max-width:360px; background:var(--card); border:1px solid var(--line);
+          border-radius:14px; padding:26px 24px; }
+  h1 { font-size:19px; margin:0 0 6px; }
+  .sub { color:var(--muted); font-size:13px; margin:0 0 20px; line-height:1.6; }
+  label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
+  input { width:100%; padding:10px 12px; margin-bottom:14px; border-radius:8px;
+          border:1px solid var(--line); background:var(--bg); color:var(--text); font-size:14px; }
+  button { width:100%; padding:10px; border:0; border-radius:8px; background:var(--blue);
+           color:#fff; font-size:14px; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:default; }
+  .msg { min-height:18px; margin-top:12px; font-size:13px; }
+  .msg.err { color:var(--red); }
+  .hint { color:var(--muted); font-size:12px; margin-top:14px; line-height:1.6; }
+</style>
+</head>
+<body>
+<form class="card" id="form">
+  <h1>CMCC 摄像头桥接</h1>
+  <p class="sub">请输入管理页账号密码后查看状态</p>
+  <label for="user">账号</label>
+  <input id="user" type="text" autocomplete="username" required autofocus>
+  <label for="pass">密码</label>
+  <input id="pass" type="password" autocomplete="current-password" required>
+  <button id="btn" type="submit">登录</button>
+  <div class="msg" id="msg"></div>
+  <div class="hint">密码可在 docker/.env 的 BRIDGE_WEB_PASSWORD 设置；未设置时首次启动自动生成并保存到数据目录。</div>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+$("form").addEventListener("submit", async function(e){
+  e.preventDefault();
+  const btn = $("btn"), msg = $("msg");
+  btn.disabled = true; msg.textContent = ""; msg.className = "msg";
+  try {
+    const r = await fetch("/api/auth/login", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({user: $("user").value.trim(), password: $("pass").value})
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) { location.replace("/"); return; }
+    msg.textContent = d.message || "登录失败"; msg.className = "msg err";
+  } catch(err) { msg.textContent = "请求失败：" + err; msg.className = "msg err"; }
+  btn.disabled = false;
+});
+</script>
+</body>
+</html>
+"""
+
 _PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -72,7 +139,8 @@ _PAGE = r"""<!DOCTYPE html>
     <h1>CMCC 摄像头桥接状态</h1>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <span id="pill" class="pill"><span class="dot"></span><span id="pillText">加载中…</span></span>
-      <button id="logoutBtn" class="ghost" onclick="doLogout()" style="display:none">退出登录 / 清空 token</button>
+      <button id="logoutBtn" class="ghost" onclick="doLogout()" style="display:none">退出和家亲账号 / 清空 token</button>
+      <button id="lockBtn" class="ghost" onclick="doAuthLogout()" style="display:none">锁定管理页</button>
     </div>
   </header>
 
@@ -99,7 +167,7 @@ _PAGE = r"""<!DOCTYPE html>
       <div class="row"><span class="k">启用摄像头</span><span class="v big" id="camCount">-</span></div>
       <div class="row"><span class="k">Token 缓存</span><span class="v big" id="tokSummary">-</span></div>
     </div>
-    <div class="hint">每台摄像头一条独立 RTSP 地址 + 一个独立 ONVIF 端口，EasyNVR 里每台分别添加一条通道。页面每 2 秒自动刷新，仅限局域网访问。</div>
+    <div class="hint">每台摄像头一条独立 RTSP 地址 + 一个独立 ONVIF 端口，EasyNVR 里每台分别添加一条通道。页面每 5 秒自动刷新，需登录访问，仅限局域网使用。</div>
   </div>
 
   <div id="camCards" class="camgrid"></div>
@@ -122,7 +190,7 @@ _PAGE = r"""<!DOCTYPE html>
     <h2>最近日志（自动刷新） <label class="hint"><input type="checkbox" id="autoScroll" checked> 自动滚动到底部</label></h2>
     <pre id="logBox">加载中…</pre>
   </div>
-  <div class="hint">仅在局域网访问，不要暴露到公网。</div>
+  <div class="hint">管理页需账号密码登录，仅限局域网访问，不要暴露到公网。</div>
 </div>
 
 <script>
@@ -205,6 +273,7 @@ function render(d){
   const pill = $("pill"), txt = $("pillText");
   $("loginCard").style.display = need ? "block" : "none";
   $("logoutBtn").style.display = d.logged_in ? "inline-block" : "none";
+  $("lockBtn").style.display = d.auth_required ? "inline-block" : "none";
   const warns = d.warnings || [];
   const wb = $("warnBox");
   if (warns.length) {
@@ -324,10 +393,21 @@ async function doLogout(){
   btn.disabled = false;
   tick();
 }
+async function doAuthLogout(){
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}"
+    });
+  } catch(e) {}
+  location.replace("/");
+}
 async function tick(){
   if (document.hidden) return;
   try {
     const r = await fetch("/api/status", {cache:"no-store"});
+    if (r.status === 401) { location.replace("/"); return; }
     const d = await r.json();
     render(d);
   } catch(e) {
@@ -350,93 +430,150 @@ class _Server(ThreadingHTTPServer):
 
 
 class _Handler(BaseHTTPRequestHandler):
+    """HTTP 路由：鉴权只在 _authed() 一处判定；/healthz 与 /api/auth/login 为白名单。"""
+
     server_version = "CMCCBridgeStatus/2.0"
 
     def log_message(self, fmt, *args):
         pass
 
-    def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
-            body = _PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif path == "/api/status":
-            try:
-                state = self.server.get_state() or {}
-                state["logs"] = (self.server.get_logs() or [])[-150:]
-                state["now"] = time.time()
-                body = json.dumps(state, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except Exception as e:
-                body = json.dumps({"error": str(e)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-        elif path == "/healthz":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"ok")
-        else:
-            self.send_response(404)
-            self.end_headers()
+    # ── 通用 helper ─────────────────────────────────────────
+    def _auth(self):
+        return getattr(self.server, "web_auth", None)
 
-    def do_POST(self):
-        path = self.path.split("?", 1)[0]
-        if path not in ("/api/login", "/api/logout"):
-            self.send_response(404)
-            self.end_headers()
-            return
+    def _authed(self):
+        auth = self._auth()
+        if auth is None or not auth.enabled:
+            return True
+        return auth.valid_session(WebAuth.session_from_cookie(self.headers.get("Cookie")))
+
+    def _client_ip(self):
+        return self.client_address[0] if self.client_address else "?"
+
+    def _send(self, code, body, content_type, extra_headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code, obj, extra_headers=None):
+        self._send(code, json.dumps(obj, ensure_ascii=False),
+                   "application/json; charset=utf-8", extra_headers)
+
+    def _read_json(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
         raw = self.rfile.read(min(max(length, 0), 4096)) if length > 0 else b""
         try:
-            payload = json.loads(raw.decode("utf-8") or "{}")
+            return json.loads(raw.decode("utf-8") or "{}")
         except Exception:
-            payload = {}
-        if path == "/api/login":
-            handler = getattr(self.server, "login_handler", None)
-            if handler is None:
-                result = {"ok": False, "message": "当前未启用网页登录"}
+            return {}
+
+    def _deny(self):
+        self._json(401, {"ok": False, "auth_required": True, "message": "请先登录管理页"})
+
+    # ── GET ─────────────────────────────────────────────────
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/healthz":
+            self._send(200, b"ok", "text/plain")
+            return
+        if path == "/api/auth/status":
+            auth = self._auth()
+            self._json(200, {"auth_required": bool(auth and auth.enabled),
+                             "authenticated": self._authed()})
+            return
+        if not self._authed():
+            if path in ("/", "/index.html"):
+                self._send(200, _LOGIN_PAGE, "text/html; charset=utf-8")
             else:
-                try:
-                    result = handler(payload.get("phone", ""), payload.get("password", ""))
-                except Exception as e:
-                    result = {"ok": False, "message": str(e)[:200]}
+                self._deny()
+            return
+        if path in ("/", "/index.html"):
+            self._send(200, _PAGE, "text/html; charset=utf-8")
+        elif path == "/api/status":
+            try:
+                auth = self._auth()
+                state = dict(self.server.get_state() or {})
+                state["logs"] = (self.server.get_logs() or [])[-150:]
+                state["auth_required"] = bool(auth and auth.enabled)
+                state["now"] = time.time()
+                self._json(200, state)
+            except Exception as e:
+                self._json(500, {"error": str(e)})
         else:
-            handler = getattr(self.server, "logout_handler", None)
-            if handler is None:
-                result = {"ok": False, "message": "当前版本不支持退出登录"}
-            else:
-                try:
-                    result = handler()
-                except Exception as e:
-                    result = {"ok": False, "message": str(e)[:200]}
-        body = json.dumps(result, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+            self.send_response(404)
+            self.end_headers()
+
+    # ── POST ────────────────────────────────────────────────
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        payload = self._read_json()
+        # 管理页登录/登出独立路径；/api/login、/api/logout 保留给和家亲账号
+        if path == "/api/auth/login":
+            self._handle_auth_login(payload)
+            return
+        if not self._authed():
+            self._deny()
+            return
+        if path == "/api/auth/logout":
+            self._handle_auth_logout()
+        elif path in ("/api/login", "/api/logout"):
+            self._handle_bridge_api(path, payload)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _handle_auth_login(self, payload):
+        auth = self._auth()
+        if auth is None or not auth.enabled:
+            self._json(200, {"ok": True})
+            return
+        ip = self._client_ip()
+        if not auth.allow_attempt(ip):
+            self._json(429, {"ok": False, "message": "尝试次数过多，请 1 分钟后再试"})
+            return
+        if not auth.verify(payload.get("user"), payload.get("password")):
+            auth.record_failure(ip)
+            self._json(401, {"ok": False, "message": "账号或密码不正确"})
+            return
+        auth.clear_failures(ip)
+        sid = auth.issue_session()
+        cookie = (f"{COOKIE_NAME}={sid}; Path=/; HttpOnly; SameSite=Lax; "
+                  f"Max-Age={int(auth.session_ttl)}")
+        self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    def _handle_auth_logout(self):
+        auth = self._auth()
+        if auth is not None:
+            auth.revoke_session(WebAuth.session_from_cookie(self.headers.get("Cookie")))
+        cookie = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    def _handle_bridge_api(self, path, payload):
+        key = "login_handler" if path == "/api/login" else "logout_handler"
+        handler = getattr(self.server, key, None)
+        if handler is None:
+            result = {"ok": False, "message": "当前未启用该操作"}
+        else:
+            try:
+                result = (handler(payload.get("phone", ""), payload.get("password", ""))
+                          if path == "/api/login" else handler())
+            except Exception as e:
+                result = {"ok": False, "message": str(e)[:200]}
+        self._json(200, result)
 
 
 def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_host=None,
-                     login_handler=None, logout_handler=None):
+                     login_handler=None, logout_handler=None, web_auth=None):
     """启动状态网页服务；端口被占用时自动尝试 port-1 ... port-max_fallback。"""
     actual = int(port)
     shown = display_host or (host if host not in ("0.0.0.0", "", None) else "127.0.0.1")
@@ -447,7 +584,9 @@ def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_h
             srv.get_logs = get_logs
             srv.login_handler = login_handler
             srv.logout_handler = logout_handler
-            print(f"状态页: http://{shown}:{actual}/ （浏览器打开可看地址、token、推流和日志）")
+            srv.web_auth = web_auth
+            mode = "需登录" if (web_auth and web_auth.enabled) else "免登录"
+            print(f"状态页: http://{shown}:{actual}/ （{mode}；浏览器打开可看地址、token、推流和日志）")
             srv.serve_forever()
             return actual
         except OSError as e:
@@ -458,10 +597,11 @@ def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_h
 
 
 def start_web_server_thread(host, port, get_state, get_logs, display_host=None,
-                            login_handler=None, logout_handler=None):
+                            login_handler=None, logout_handler=None, web_auth=None):
     t = threading.Thread(
         target=start_web_server,
-        args=(host, port, get_state, get_logs, 10, display_host, login_handler, logout_handler),
+        args=(host, port, get_state, get_logs, 10, display_host,
+              login_handler, logout_handler, web_auth),
         daemon=True,
     )
     t.start()
