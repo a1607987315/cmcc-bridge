@@ -1,0 +1,5 @@
+# 构建上下文只需要 shared/ 和 docker/，其余目录不进构建上下文
+windows/
+docker/token_cache.json
+**/__pycache__
+**/*.pyc

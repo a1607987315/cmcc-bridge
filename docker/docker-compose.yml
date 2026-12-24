@@ -1,0 +1,74 @@
+services:
+  cmcc-bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        # x86（amd64）不用改；ARM 飞牛改成 arm64
+        MTX_ARCH: ${MTX_ARCH:-amd64}
+        # 基础镜像：默认走 daocloud 镜像源，飞牛直接 docker compose up -d --build 即可；
+        # 拉不动时可在 .env 换前缀，或执行 sh build.sh 自动依次尝试多个源
+        BASE_IMAGE: ${BASE_IMAGE:-docker.m.daocloud.io/library/python:3.11-slim}
+        # PyPI 首选源；该源失败时 Dockerfile 会自动依次尝试阿里云/腾讯云/清华/中科大/官方
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+        # 镜像源 HTTPS 证书有问题时填域名，例如 mirrors.aliyun.com；一般留空
+        PIP_TRUSTED_HOST: ${PIP_TRUSTED_HOST:-}
+        # MediaMTX 下载地址，留空表示自动按 GitHub 官方 → 多个加速源 依次尝试
+        MEDIAMTX_URL: ${MEDIAMTX_URL:-}
+    image: cmcc-bridge:local
+    container_name: cmcc-bridge
+    # host 网络：8554 / 8089、8090... / 9080 直接监听在飞牛宿主机上，EasyNVR 用飞牛 IP 即可访问
+    # 同时容器内 ffmpeg -> 127.0.0.1:8554 的内网推流也通
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      # 飞牛的局域网 IP（EasyNVR 能访问到的那个）。留空则自动用默认路由网卡 IP
+      BRIDGE_HOST_IP: ${BRIDGE_HOST_IP:-}
+      # 可选：token_cache.json 失效时才用于重新登录。不填也可以：在状态页 http://飞牛IP:9080/ 网页登录一次即可
+      CMCC_PHONE: ${CMCC_PHONE:-}
+      CMCC_PASSWORD: ${CMCC_PASSWORD:-}
+      # 启用哪些摄像头：all=账号下全部（默认）；也可以填 0 或 0,2（按 queryList 顺序，从 0 开始）
+      # 第 1 台固定用 RTSP 路径 /camera + ONVIF 端口 8089，第 N 台用 /cameraN + 端口 (8088+N)
+      CMCC_CAM_INDEX: ${CMCC_CAM_INDEX:-all}
+      # ONVIF 起始端口（默认 8089；第 2 台起依次 +1，被占用会继续往上顺延并打印日志/状态页提示）
+      BRIDGE_ONVIF_PORT: ${BRIDGE_ONVIF_PORT:-8089}
+      # RTSP 端口（默认 8554；MediaMTX 与桥接联动，EasyNVR 填 rtsp://IP:端口/cameraN）
+      BRIDGE_RTSP_PORT: ${BRIDGE_RTSP_PORT:-8554}
+      # MediaMTX 的 HLS / WebRTC 预览端口（默认 8888 / 8889，一般不用改）
+      BRIDGE_HLS_PORT: ${BRIDGE_HLS_PORT:-8888}
+      BRIDGE_WEBRTC_PORT: ${BRIDGE_WEBRTC_PORT:-8889}
+      # 状态网页端口：http://飞牛IP:9080/
+      BRIDGE_WEB_PORT: ${BRIDGE_WEB_PORT:-9080}
+      # token 缓存文件（放在上面挂载的 data 目录里，重启不丢）
+      CMCC_TOKEN_CACHE: /app/data/token_cache.json
+      # 可选调优（一般不用改）：ffmpeg 编码线程数（默认 2，省内存可设 1）
+      BRIDGE_FFMPEG_THREADS: ${BRIDGE_FFMPEG_THREADS:-2}
+      # 编码预设（默认 veryfast 与旧版一致先保出画；出画后想省 CPU 可设 ultrafast 逐项验证）
+      BRIDGE_FFMPEG_PRESET: ${BRIDGE_FFMPEG_PRESET:-veryfast}
+      # 输出缩放（默认 1280:720，与 Windows 一致）：源流 2304x1296 是 H.264 Level 5.0，
+      # 不缩到 720p 时浏览器 WebRTC 预览（8889）会灰屏/无画面；要保留源分辨率可设 none
+      BRIDGE_FFMPEG_SCALE: ${BRIDGE_FFMPEG_SCALE:-1280:720}
+      # ONVIF 快照缓存秒数（默认 10，只按需抓帧；0=每次请求都抓）
+      BRIDGE_SNAPSHOT_TTL: ${BRIDGE_SNAPSHOT_TTL:-10}
+      # 视频模式：默认 transcode（旧版命令）。注意不要预探测云端直播地址：
+      # ffprobe 先打开地址会让 ffmpeg 拿到 Invalid data。copy=强制直通（不探测，
+      # 仅源 H.264 且不需缩放时用，失败自动回退转码）；auto 等同 transcode
+      BRIDGE_VIDEO_MODE: ${BRIDGE_VIDEO_MODE:-transcode}
+      # 转码限帧（默认 0=不限，与旧版一致；出画后可设 15 省 CPU）
+      BRIDGE_FFMPEG_FPS: ${BRIDGE_FFMPEG_FPS:-0}
+      # 音频：默认 aac 重编码（旧版）；copy=直通、off=丢弃（出画后逐项开）
+      BRIDGE_AUDIO: ${BRIDGE_AUDIO:-aac}
+      # 无帧看门狗秒数：ffmpeg 进程在但超过此秒数无新帧就 kill 自动重取流
+      BRIDGE_WATCHDOG_NO_FRAME_SEC: ${BRIDGE_WATCHDOG_NO_FRAME_SEC:-30}
+    # 可选：限制容器最大内存（需要时取消注释）
+    # mem_limit: 512m
+    volumes:
+      # token 缓存目录（挂目录不要挂单文件：宿主文件不存在时 Docker 会把
+      # token_cache.json 建成目录，缓存永远写不进去、重启就丢登录态）
+      - ./data:/app/data
+      # 加密凭据：账号密码只以密文存 cred.enc；种子文件放在项目目录之外。
+      # 用法见 docker/.env.example 的「凭据加密」章节。
+      # 注意：下面的种子路径按你实际存放位置改（示例假设在 /vol1/1000/.cmcc-seed）。
+      - ./cred.enc:/app/cred.enc:ro
+      - /vol1/1000/.cmcc-seed:/app/cred.seed:ro

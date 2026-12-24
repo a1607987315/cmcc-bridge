@@ -1,0 +1,191 @@
+# cmcc-bridge 修复版更新说明（2026-12-20）
+
+## 这次修什么
+
+现象：token 还有效，但推流状态没了、监控不定时掉线且不自愈。
+根因不是 token 过期，是 ffmpeg 僵死没人管 + 保活假报成功。本版逐项修复：
+
+1. **ffmpeg 无帧看门狗（治本）**
+   - 输入加 `-rw_timeout 15000000`：云端 FLV 15 秒没数据，ffmpeg 自己退出。
+   - stderr 不再丢弃：后台解析 `frame=` 计数记录「最近帧时间」，环形保留最近
+     50 行日志（云端流地址/token 自动脱敏）。
+   - 进程还在但超过 30 秒无新帧 → 主动 kill，监控线程立即重新取流重启。
+     阈值可用 `BRIDGE_WATCHDOG_NO_FRAME_SEC` 调。
+2. **保活不再假报 OK**
+   - 全部 HTTP 请求加 15 秒超时（登录/视频鉴权/设备列表/取流/保活/云台），
+     网络卡住不会再拖死保活线程。
+   - 保活按返回码分类：非成功码记失败并计数，连续 3 次或 token/区域类
+     错误触发重登（受 60 秒登录冷却约束，防风控）。成功日志改为 5 分钟
+     汇总一条，不再刷满状态页日志。
+3. **区域错误 5100006 自愈**
+   - 以前命中 `device not exist or not in this region` 只会拿旧区域地址
+     反复重试，永远好不了。现在走重登路径刷新设备列表与区域地址
+     （同样受失败阈值 + 冷却约束）。无账号密码时状态页会明确提示重新登录。
+4. **重试退避**
+   - 取流失败指数退避（3/6/12/24/48/60 秒封顶）；监控重启失败退避
+     5 秒翻倍、封顶 120 秒。云端抖动时不再高频请求触发风控。
+   - 顺带修了一个监控线程持锁调 ensure_stream 的自死锁隐患（改 RLock）。
+5. **日志与状态页**
+   - 日志带完整日期时间；状态页每台新增「最近帧（几秒前）/ 视频模式 /
+     源编码 / ffmpeg 重启次数 / 看门狗 kill 次数 / 保活返回码」。
+   - 状态页刷新 2 秒 → 5 秒，页面隐藏时暂停请求。
+
+## CPU 优化
+
+- **视频模式 `BRIDGE_VIDEO_MODE=auto`（默认）**：启动时 ffprobe 探测源编码
+  （结果缓存 6 小时，重启不重复探测）。
+  - 源已是 H.264 且分辨率不超目标 → `-c:v copy` 直通，几乎不吃 CPU
+    （带 genpts/时间戳归零处理 FLV→RTSP 时间戳问题；copy 失败或无帧
+    会自动标记，下次重启回退转码）。
+  - 源是 HEVC（和家亲常见 2304x1296）或需要缩到 720p → 必须转码
+    （HEVC 直通 EasyNVR/老盒子解不了）。
+  - 可强制：`copy` / `transcode`。
+- **转码降耗**：preset 默认 `veryfast` → `ultrafast`；限帧 15fps
+  （`BRIDGE_FFMPEG_FPS`，0=不限）；CRF 20→23、码率上限 6M→4M；
+  源分辨率已达标时跳过缩放滤镜。
+- **音频 `BRIDGE_AUDIO=auto`（默认）**：源 AAC 直接 copy；设 `off`
+  完全丢弃音频最省；`aac` 强制转码（32k 单声道）。
+- **预期**：源 H.264 走 copy 时单路 CPU 接近 0；源 HEVC 仍要转码，
+  ultrafast+限帧+降码率预计比旧版省约 30%–50%（实际看 NAS CPU）。
+  注意：`BRIDGE_FFMPEG_SCALE=none` 且源 HEVC 时是全分辨率转码，反而更吃
+  CPU；想省 CPU 保持默认 1280:720。
+
+## Windows 与 Docker 同步
+
+两套部署跑同一份 `shared/` 代码，本版同步修正：
+
+- **Windows**：`windows/core/start.ps1` 以前只要 `runtime/bridge.exe`
+  存在就跑旧打包 exe，绕过 shared 全部修复。现在默认跑 shared 源码，
+  只有显式设 `BRIDGE_USE_EXE=1` 才用 exe；检测到旧 exe 会打印提醒。
+  新开关默认值（auto/ultrafast/15fps）已在脚本里设好，不覆盖已有环境变量。
+- **Docker**：Dockerfile 本来就 `COPY shared /app`，新文件自动进镜像；
+  `docker-compose.yml` / `.env.example` 同步 preset 默认 ultrafast，
+  并透传 `BRIDGE_VIDEO_MODE / BRIDGE_FFMPEG_FPS / BRIDGE_AUDIO /
+  BRIDGE_WATCHDOG_NO_FRAME_SEC`。
+- 本包不含 `windows/runtime`（74M 的 venv/ffmpeg/mediamtx 运行时），
+  更新时保留你原目录的 runtime，不要删。
+
+## 更新部署步骤
+
+### Docker（飞牛 NAS）
+
+1. 备份：把现有项目目录整个复制一份（如 `cmcc-bridge.bak-20261220`），
+   特别保留 `docker/token_cache.json`、`docker/cred.enc`、种子文件、
+   `docker/.env`（你的真实配置）。
+2. 解压本包，用其中的 `shared/`、`docker/Dockerfile`、
+   `docker/docker-compose.yml`、`docker/.env.example` 覆盖对应文件；
+   **不要覆盖**你自己的 `.env`、`token_cache.json`、`cred.enc`。
+   （.env 里若写了 `BRIDGE_FFMPEG_PRESET=veryfast` 想省 CPU 改成
+   `ultrafast`，或删掉该行用默认。）
+3. 重建重启：`cd docker && docker compose up -d --build`
+4. 看日志确认：`docker logs -f cmcc-bridge`，应看到
+   `[relay:camera] 源编码=... -> 视频模式=copy/transcode` 和带日期的日志。
+
+### Windows
+
+1. 停掉正在运行的桥接（控制面板停止，或结束 bridge/mediamtx 进程）。
+2. 备份原项目目录；保留 `windows/runtime`（含 token_cache.json、
+   cred.dat、ffmpeg.exe、mediamtx.exe、.venv）。
+3. 用本包的 `shared/` 和 `windows/core/start.ps1` 覆盖对应文件；
+   删除或改名 `windows/runtime/bridge.exe`（旧打包版，会绕过修复）。
+4. 按原方式启动（run.bat / 控制面板），看状态页和日志。
+
+## 回滚方法
+
+- Docker：停容器，把备份目录的 `shared/` 与 `docker/` 文件拷回，
+  `docker compose up -d --build`。token/凭据文件没动过，不用重新登录。
+- Windows：停桥接，把备份的 `shared/` 与 `windows/core/start.ps1` 拷回，
+  按原方式启动（旧 bridge.exe 若已删，从备份 runtime 里拷回即可）。
+
+## 观察指标（状态页 http://NAS或电脑IP:9080/）
+
+- **最近帧**：应始终在几秒内；若涨到 30 秒，看门狗会 kill 并自动重取流，
+  「看门狗 kill 次数」+1、「ffmpeg 重启次数」+1，随后最近帧恢复——
+  这就是自愈生效，不用人工重启。
+- **保活返回码**：正常为 0；连续失败会显示次数，满 3 次自动重登。
+- **视频模式/源编码**：确认 copy 还是 transcode，与 CPU 占用对照。
+- 日志里搜 `无帧看门狗`、`保活失败`、`5100006`，能定位每次掉线原因；
+  若看门狗频繁触发（每小时多次），说明云端流本身经常断，把带时间戳的
+  日志发回分析。
+
+## 2026-12-20 二次修复：ffmpeg 启动 5 秒退出循环 + token 缓存变目录
+
+实测现象：源 HEVC 转码，ffmpeg 转发启动约 5 秒就退出、循环重启，
+最近帧尚无帧；状态页 Token 缓存「无效/缺失」、video_token 空，
+日志报 `token 缓存写入失败 Errno 21 Is a directory: '/app/token_cache.json'`。
+
+查因结论：
+
+- 转码命令本身没问题（本地用 HEVC 2304x1296 + AAC 测试流跑完整命令
+  scale/fps/ultrafast/aac copy 正常出帧）。5 秒退出最可能是新版改的
+  音频 AAC copy 推 RTSP 与该源流不兼容（旧版是音频重编码），
+  但旧版 stderr 被环形保留却不打进主日志，退出原因看不到。
+- token_cache.json 变目录是 Docker 单文件挂载经典坑：宿主文件不存在时
+  Docker 把它建成目录，缓存永远写不进去。登录取流本身是通的（能探测到
+  编码），只是缓存落不了盘、状态页只读文件误报 token 无效。
+
+本版修复：
+
+1. **ffmpeg 退出原因可见**：退出时 stderr 最后几行（脱敏）打进主日志，
+   状态页每台新增「ffmpeg 错误」行。
+2. **自动降级安全参数**：ffmpeg 启动 15 秒内无帧退出，下次自动改用旧版
+   已知可用组合（音频重编码 AAC、无 fps 滤镜）重试，不再死循环。
+3. **token 缓存双修**：compose 改挂目录 `./data:/app/data`，缓存放
+   `/app/data/token_cache.json`；代码发现缓存路径是目录时自动改用备用
+   文件并打印警告；状态页 token 状态以内存登录态为准，不再误报。
+
+### 用户侧要做的（Docker）
+
+1. 停容器：`cd docker && docker compose down`
+2. 删掉宿主上被建成的目录：`rm -rf docker/token_cache.json`
+   （它是个空目录，删掉没损失；若是文件且有内容先备份）
+3. 用新包覆盖 `shared/` 与 `docker/docker-compose.yml`（保留自己的 .env）
+4. `docker compose up -d --build`，看日志：应出现最近帧持续更新；
+   若仍退出，日志里会有 `ffmpeg: ...` 报错行，状态页也有「ffmpeg 错误」，
+   把那几行发回即可定性。
+
+## 2026-12-20 三次修复：Invalid data 真因是 ffprobe 预探测占用直播地址
+
+实测拿到真实报错：token 正常、源 HEVC 转码，ffmpeg 约 4 秒失败，
+`[vf#0:0] Invalid data found when processing input`、输出无 packets。
+
+查因结论（更正二次修复的猜测，不是音频 copy 的问题）：
+
+- 上一版为了决定 copy/转码，先用 ffprobe 打开云端 FLV 直播地址探测
+  编码，ffmpeg 再打开同一地址。云端直播地址不能被打开两次：第二次
+  拿到的是无效/截断数据，于是 Invalid data、无帧退出。旧版从不
+  预探测，所以能出画。本地模拟单次有效 URL 复现了同样的报错；
+  本地 HEVC FLV 文件上新旧三组参数都能正常出帧，参数本身没问题。
+
+本版修复：
+
+1. **默认命令与旧版逐字一致**：veryfast、crf20、maxrate 6M、音频
+   AAC 64k 重编码、不加 rw_timeout、不限帧、不预探测。看门狗只靠
+   stderr 解析 frame= + 无帧 kill，不改命令，先保证能出画。
+2. **省 CPU 全部改 opt-in**（出画后逐项开、逐项验证）：
+   `BRIDGE_FFMPEG_PRESET=ultrafast`、`BRIDGE_FFMPEG_FPS=15`、
+   `BRIDGE_AUDIO=copy` 或 `off`、`BRIDGE_VIDEO_MODE=copy`
+   （强制直通不探测，仅源 H.264 且不需缩放）、
+   `BRIDGE_FFMPEG_RW_TIMEOUT_US=15000000`。
+   `BRIDGE_VIDEO_MODE=auto` 现在等同 transcode，不再自动探测；
+   真要探测须显式 `BRIDGE_PROBE_SOURCE=1`（自担地址被占用风险）。
+   Docker/Windows 默认值已同步改回旧版（transcode/veryfast/0/aac）。
+3. **快速无帧退出逐级回退**：先关全部 opt-in 回旧版参数，再放大
+   输入探测（probesize/analyzeduration=10M）。
+4. **日志增强**：ffmpeg 退出时打印完整命令（URL/token 脱敏）+
+   stderr 前 20 行（输入探测段）+ 最后几行；状态页「ffmpeg 错误」
+   保留首行关键错误。
+
+### 用户侧要做的（Docker）
+
+1. 用新包覆盖 `shared/` 和 `docker/docker-compose.yml`，保留自己的
+   `.env`；**检查 .env 里有没有上一版抄进去的**
+   `BRIDGE_VIDEO_MODE=auto`、`BRIDGE_FFMPEG_PRESET=ultrafast`、
+   `BRIDGE_FFMPEG_FPS=15`、`BRIDGE_AUDIO=auto`，有就删掉或改回
+   transcode/veryfast/0/aac（auto 本身已无害，但其余三项是 opt-in
+   优化，先关掉验证出画）。
+2. `docker compose up -d --build`，看状态页「最近帧」是否持续几秒内、
+   视频模式 transcode。还失败就把日志里 `命令:` 行和 stderr 前 20 行
+   发回（已脱敏，可直接发）。
+3. 出画稳定后想省 CPU，再逐项打开上面的 opt-in 开关，每开一项
+   观察几分钟最近帧和 CPU。
