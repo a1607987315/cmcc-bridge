@@ -5,7 +5,7 @@ import sys, socket, urllib.request
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-IP = sys.argv[1] if len(sys.argv) > 1 else "192.168.10.19"
+IP = sys.argv[1] if len(sys.argv) > 1 else "192.168.100.90"
 PORT = sys.argv[2] if len(sys.argv) > 2 else "8089"
 URL = f"http://{IP}:{PORT}/onvif/device_service"
 

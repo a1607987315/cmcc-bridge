@@ -9,7 +9,7 @@ webrtcAddress: :8889
 # 正常启动时：start.sh(Docker) / start.ps1(Windows) 会自动改成 false 并注入真实局域网 IP，
 # 避免发布一堆 172.x 虚拟网卡地址让浏览器 ICE 选错导致灰屏。
 webrtcIPsFromInterfaces: false
-webrtcAdditionalHosts: [192.168.10.71]
+webrtcAdditionalHosts: [192.168.100.90]
 api: false
 metrics: false
 paths:

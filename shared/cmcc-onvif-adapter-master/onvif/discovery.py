@@ -145,6 +145,6 @@ def run_multi(devices):
             continue
 
 
-def run(dev_uuid, scopes, host_ip="192.168.1.138", onvif_port=8089):
+def run(dev_uuid, scopes, host_ip="192.168.100.90", onvif_port=8089):
     """单设备兼容入口。"""
     run_multi([{"uuid": dev_uuid, "scopes": scopes, "host": host_ip, "port": onvif_port}])
