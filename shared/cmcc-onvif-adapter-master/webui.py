@@ -123,6 +123,12 @@ _PAGE = r"""<!DOCTYPE html>
   .loginbox button { padding:8px 18px; border:0; border-radius:8px; background:var(--blue); color:#fff;
                      font-size:14px; cursor:pointer; }
   .loginbox button:disabled { opacity:.6; cursor:default; }
+  .ipbox { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  .ipbox select, .ipbox input { flex:1 1 180px; min-width:150px; padding:8px 10px; border-radius:8px;
+                    border:1px solid var(--line); background:var(--bg); color:var(--text); font-size:14px; }
+  .ipbox button { padding:8px 18px; border:0; border-radius:8px; background:var(--blue); color:#fff;
+                     font-size:14px; cursor:pointer; }
+  .ipbox button:disabled { opacity:.6; cursor:default; }
   pre { background:#0b1220; color:#d1e7ff; border-radius:10px; padding:12px; height:300px; overflow:auto;
         font-size:12px; line-height:1.5; white-space:pre-wrap; word-break:break-all; margin:0; }
   .hint { color:var(--muted); font-size:12px; margin-top:10px; line-height:1.6; }
@@ -167,6 +173,12 @@ _PAGE = r"""<!DOCTYPE html>
       <div class="row"><span class="k">启用摄像头</span><span class="v big" id="camCount">-</span></div>
       <div class="row"><span class="k">Token 缓存</span><span class="v big" id="tokSummary">-</span></div>
     </div>
+    <div class="ipbox">
+      <select id="hostIpSelect" aria-label="选择本机 IP"></select>
+      <input id="hostIpManual" type="text" inputmode="decimal" placeholder="手动填 IP（可选，优先于下拉）">
+      <button id="hostIpBtn" onclick="doSetHostIp()">保存 IP</button>
+    </div>
+    <div class="hint" id="hostIpMsg">本机 IP 决定下方 RTSP / ONVIF / HLS / WebRTC 地址里的 IP。自动识别会排除代理 TUN 的 198.18 网段并优先真实局域网网卡；手动选择保存后全局使用、重启不丢。WebRTC ICE 候选需重启桥接后跟上。</div>
     <div class="hint">每台摄像头一条独立 RTSP 地址 + 一个独立 ONVIF 端口，EasyNVR 里每台分别添加一条通道。页面每 5 秒自动刷新，需登录访问，仅限局域网使用。</div>
   </div>
 
@@ -310,7 +322,9 @@ function render(d){
     else if (cams.some(function(c){ return c.relay_alive; })) { pill.className = "pill warn"; txt.textContent = "正在取流/重连"; }
     else { pill.className = "pill err"; txt.textContent = "推流未启动"; }
   }
-  $("hostIp").textContent = d.host_ip || "-";
+  const srcTxt = {saved:"（已保存选择）", env:"（环境变量）", auto:"（自动识别）"}[d.host_ip_source] || "";
+  $("hostIp").textContent = (d.host_ip || "-") + srcTxt;
+  renderHostIpOptions(d);
   $("uptime").textContent = fmtDur(d.uptime || 0);
   $("camCount").textContent = cams.length ? (cams.length + " 台") : "0 台";
 
@@ -343,6 +357,45 @@ function render(d){
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   box.textContent = logs.join("\n") || "(暂无日志)";
   if ($("autoScroll").checked && nearBottom) box.scrollTop = box.scrollHeight;
+}
+let lastIpSig = "";
+function renderHostIpOptions(d){
+  const sel = $("hostIpSelect");
+  const cands = d.host_ip_candidates || [];
+  const sig = JSON.stringify([d.host_ip, d.host_ip_source, cands]);
+  if (sig === lastIpSig) return;   // 5 秒刷新不重建，避免冲掉用户正在选的值
+  lastIpSig = sig;
+  const cur = d.host_ip || "";
+  let html = '<option value="auto">自动识别（排除代理 198.18）</option>';
+  const list = cands.slice();
+  if (cur && list.indexOf(cur) < 0) list.unshift(cur);   // 已保存但不在当前网卡列表也显示
+  list.forEach(function(ip){
+    const note = (cands.indexOf(ip) < 0) ? "（不在当前网卡列表）" : "";
+    html += '<option value="' + esc(ip) + '">' + esc(ip) + note + '</option>';
+  });
+  sel.innerHTML = html;
+  sel.value = (d.host_ip_source === "saved" && cur) ? cur : "auto";
+}
+async function doSetHostIp(){
+  const manual = $("hostIpManual").value.trim();
+  const ip = manual || $("hostIpSelect").value;
+  const btn = $("hostIpBtn"), msg = $("hostIpMsg");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/host-ip", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ip: ip})
+    });
+    const d = await r.json();
+    msg.textContent = d.message || (d.ok ? "已保存" : "保存失败");
+    msg.className = "hint " + (d.ok ? "ok" : "err");
+    if (d.ok) { $("hostIpManual").value = ""; lastIpSig = ""; lastCamSig = ""; toast("本机 IP 已更新"); }
+  } catch(e) {
+    msg.textContent = "请求失败：" + e; msg.className = "hint err";
+  }
+  btn.disabled = false;
+  tick();
 }
 async function doLogin(){
   const phone = $("loginPhone").value.trim();
@@ -533,7 +586,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/auth/logout":
             self._handle_auth_logout()
-        elif path in ("/api/login", "/api/logout"):
+        elif path in ("/api/login", "/api/logout", "/api/host-ip"):
             self._handle_bridge_api(path, payload)
         else:
             self.send_response(404)
@@ -566,21 +619,26 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True}, {"Set-Cookie": cookie})
 
     def _handle_bridge_api(self, path, payload):
-        key = "login_handler" if path == "/api/login" else "logout_handler"
+        key = {"login": "login_handler", "logout": "logout_handler",
+               "host-ip": "host_ip_handler"}[path.rsplit("/", 1)[-1]]
         handler = getattr(self.server, key, None)
         if handler is None:
             result = {"ok": False, "message": "当前未启用该操作"}
         else:
             try:
-                result = (handler(payload.get("phone", ""), payload.get("password", ""))
-                          if path == "/api/login" else handler())
+                if path == "/api/login":
+                    result = handler(payload.get("phone", ""), payload.get("password", ""))
+                elif path == "/api/host-ip":
+                    result = handler(payload.get("ip", ""))
+                else:
+                    result = handler()
             except Exception as e:
                 result = {"ok": False, "message": str(e)[:200]}
         self._json(200, result)
 
 
 def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_host=None,
-                     login_handler=None, logout_handler=None, web_auth=None):
+                     login_handler=None, logout_handler=None, host_ip_handler=None, web_auth=None):
     """启动状态网页服务；端口被占用时自动尝试 port-1 ... port-max_fallback。"""
     actual = int(port)
     shown = display_host or (host if host not in ("0.0.0.0", "", None) else "127.0.0.1")
@@ -591,6 +649,7 @@ def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_h
             srv.get_logs = get_logs
             srv.login_handler = login_handler
             srv.logout_handler = logout_handler
+            srv.host_ip_handler = host_ip_handler
             srv.web_auth = web_auth
             mode = "需登录" if (web_auth and web_auth.enabled) else "免登录"
             print(f"状态页: http://{shown}:{actual}/ （{mode}；浏览器打开可看地址、token、推流和日志）")
@@ -604,11 +663,12 @@ def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_h
 
 
 def start_web_server_thread(host, port, get_state, get_logs, display_host=None,
-                            login_handler=None, logout_handler=None, web_auth=None):
+                            login_handler=None, logout_handler=None, host_ip_handler=None,
+                            web_auth=None):
     t = threading.Thread(
         target=start_web_server,
         args=(host, port, get_state, get_logs, 10, display_host,
-              login_handler, logout_handler, web_auth),
+              login_handler, logout_handler, host_ip_handler, web_auth),
         daemon=True,
     )
     t.start()

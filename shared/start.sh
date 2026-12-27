@@ -36,26 +36,74 @@ fi
 # 1) 按环境变量生成端口联动的 mediamtx 配置（用 | 作分隔符，避免替换内容里的 / 冲突）
 # WebRTC ICE 候选：只发布飞牛的真实局域网 IP，避免一堆 172.x 虚拟网卡地址让浏览器选错导致灰屏。
 # 用官方配置项 webrtcIPsFromInterfaces:false + webrtcAdditionalHosts:[IP]（v1.22.1 支持）。
-# BRIDGE_HOST_IP 由 compose 传入；若为空则回退用默认路由网卡 IP。
-MEDIA_IP="${BRIDGE_HOST_IP:-}"
-# 容器里不一定装了 ip 命令（python:slim 默认没有 iproute2），先用 ip，取不到再用 python 按默认出口探测
-if [ -z "$MEDIA_IP" ] && command -v ip >/dev/null 2>&1; then
-    MEDIA_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p' | head -1)
+# 对外 IP 优先级：状态页保存的选择（/app/data/host_ip.txt）> BRIDGE_HOST_IP > 自动识别。
+# 自动识别排除代理 TUN 的 198.18.0.0/15、回环、链路本地，优先真实局域网网卡
+# （192.168 > 10 > 172.16/12），避免代理劫持默认路由时把 ICE/地址写成 198.18.0.1。
+MEDIA_IP=""
+if [ -f /app/data/host_ip.txt ]; then
+    MEDIA_IP=$(head -1 /app/data/host_ip.txt 2>/dev/null | tr -d ' \r\n')
 fi
 if [ -z "$MEDIA_IP" ]; then
+    MEDIA_IP="${BRIDGE_HOST_IP:-}"
+fi
+case "$MEDIA_IP" in
+    198.18.*|198.19.*|127.*|169.254.*|0.*)
+        echo "⚠ 对外 IP $MEDIA_IP 是代理 TUN/回环等不可用地址，已忽略，改自动识别真实网卡"
+        MEDIA_IP=""
+        ;;
+esac
+if [ -z "$MEDIA_IP" ]; then
     MEDIA_IP=$(python3 -c '
-import socket
+import socket, struct
+try:
+    import fcntl
+except Exception:
+    fcntl = None
+found = set()
+try:
+    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        found.add(info[4][0])
+except Exception:
+    pass
+if fcntl:
+    try:
+        for _i, name in socket.if_nameindex():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                packed = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name[:15].encode()))
+                found.add(socket.inet_ntoa(packed[20:24]))
+            except Exception:
+                pass
+            finally:
+                s.close()
+    except Exception:
+        pass
+probe = ""
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try:
-    s.connect(("223.5.5.5", 80)); print(s.getsockname()[0])
+    s.connect(("223.5.5.5", 80)); probe = s.getsockname()[0]; found.add(probe)
 except Exception:
     pass
 finally:
     s.close()
+def ok(ip):
+    p = ip.split(".")
+    if len(p) != 4 or not all(x.isdigit() and 0 <= int(x) <= 255 for x in p):
+        return False
+    a, b = int(p[0]), int(p[1])
+    return not (a in (0, 127) or (a == 169 and b == 254) or (a == 198 and b in (18, 19)) or a >= 224)
+def score(ip):
+    p = [int(x) for x in ip.split(".")]
+    s = 100 if p[:2] == [192, 168] else 90 if p[0] == 10 else 80 if p[0] == 172 and 16 <= p[1] <= 31 else 40 if p[0] == 100 and 64 <= p[1] <= 127 else 50
+    return s + (10 if ip == probe else 0)
+cands = sorted((ip for ip in found if ok(ip)), key=lambda ip: (-score(ip), ip))
+print(cands[0] if cands else "")
 ' 2>/dev/null)
 fi
-if [ -z "$MEDIA_IP" ] && command -v hostname >/dev/null 2>&1; then
-    MEDIA_IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+if [ -n "$MEDIA_IP" ]; then
+    # 传给桥接主程序，保证状态页/RTSP/ONVIF 地址与 MediaMTX ICE 用同一个 IP
+    BRIDGE_HOST_IP="$MEDIA_IP"
+    export BRIDGE_HOST_IP
 fi
 ICE_HOSTS="[]"
 ICE_FROM_IFACES="true"

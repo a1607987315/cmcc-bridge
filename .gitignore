@@ -12,3 +12,4 @@ cred_web.enc
 cred_web.seed
 *.bak-*
 __pycache__/
+host_ip.txt

@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import base64
 import struct
+import ipaddress
 
 # 强制 UTF-8 输出，避免中文在 GBK 终端乱码
 if hasattr(sys.stdout, "reconfigure"):
@@ -138,18 +139,176 @@ from webui import start_web_server_thread
 from webauth import WebAuth
 
 
-def local_ip():
+# ── 本机对外 IP（状态页可选择，保存后全局使用）────────────
+# 代理 TUN（如 FlClash）会劫持默认路由，UDP 探测出口会拿到 198.18.0.1
+# 这类基准测试网段地址，EasyNVR/盒子根本连不上。所以自动识别时排除
+# 198.18.0.0/15、回环、链路本地，优先真实局域网网卡；状态页还可手动
+# 选择/填写并保存到 host_ip.txt（token 缓存同目录，重启不丢，
+# Docker/Windows 启动脚本也会读它给 MediaMTX 的 WebRTC ICE 用）。
+# 优先级：状态页保存的选择 > BRIDGE_HOST_IP 环境变量 > 自动识别。
+_HOST_IP_FILE = os.getenv("BRIDGE_HOST_IP_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(os.getenv("CMCC_TOKEN_CACHE") or ""))
+    if os.getenv("CMCC_TOKEN_CACHE") else RUN_DIR,
+    "host_ip.txt",
+)
+_EXCLUDED_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
+    "198.18.0.0/15",   # 代理 TUN 常用网段（FlClash 等），不是真实局域网
+    "224.0.0.0/4", "240.0.0.0/4",
+))
+
+
+def _valid_host_ip(ip):
+    """可作为对外地址的 IPv4：格式对，且不是回环/链路本地/代理 TUN 网段。"""
+    try:
+        addr = ipaddress.IPv4Address(str(ip or "").strip())
+    except Exception:
+        return False
+    return not any(addr in net for net in _EXCLUDED_NETS)
+
+
+def _ip_score(ip, probe_ip=""):
+    addr = ipaddress.IPv4Address(ip)
+    if addr in ipaddress.ip_network("192.168.0.0/16"):
+        score = 100
+    elif addr in ipaddress.ip_network("10.0.0.0/8"):
+        score = 90
+    elif addr in ipaddress.ip_network("172.16.0.0/12"):
+        score = 80
+    elif addr in ipaddress.ip_network("100.64.0.0/10"):
+        score = 40    # CGNAT / Tailscale，能用但局域网优先
+    else:
+        score = 50    # 公网地址（VPS 等场景）
+    if ip == probe_ip:
+        score += 10   # 默认出口网卡加分（代理 TUN 地址已被排除，不会加到它头上）
+    return score
+
+
+def _probe_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("223.5.5.5", 80))
         return s.getsockname()[0]
     except Exception:
-        return "127.0.0.1"
+        return ""
     finally:
         s.close()
 
 
-HOST_IP = os.getenv("BRIDGE_HOST_IP") or local_ip()
+def host_ip_candidates():
+    """枚举本机所有可用 IPv4（已排除代理 TUN/回环/链路本地），按推荐顺序排。"""
+    found = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.add(info[4][0])
+    except Exception:
+        pass
+    if os.name != "nt":
+        # Linux：逐个网卡 ioctl 取地址（getaddrinfo 在容器里常只给回环）
+        try:
+            import fcntl
+            for _idx, name in socket.if_nameindex():
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    packed = fcntl.ioctl(
+                        s.fileno(), 0x8915,  # SIOCGIFADDR
+                        struct.pack("256s", name[:15].encode()),
+                    )
+                    found.add(socket.inet_ntoa(packed[20:24]))
+                except Exception:
+                    pass
+                finally:
+                    s.close()
+        except Exception:
+            pass
+    probe = _probe_ip()
+    if probe:
+        found.add(probe)
+    cands = [ip for ip in found if _valid_host_ip(ip)]
+    cands.sort(key=lambda ip: (-_ip_score(ip, probe), ip))
+    return cands
+
+
+def local_ip():
+    cands = host_ip_candidates()
+    return cands[0] if cands else "127.0.0.1"
+
+
+def _load_saved_host_ip():
+    try:
+        with open(_HOST_IP_FILE, "r", encoding="utf-8") as f:
+            ip = f.read().strip()
+        return ip if _valid_host_ip(ip) else ""
+    except Exception:
+        return ""
+
+
+def _resolve_host_ip():
+    """返回 (IP, 来源)：saved=状态页保存，env=环境变量，auto=自动识别。"""
+    saved = _load_saved_host_ip()
+    if saved:
+        return saved, "saved"
+    env_ip = (os.getenv("BRIDGE_HOST_IP") or "").strip()
+    if env_ip and _valid_host_ip(env_ip):
+        return env_ip, "env"
+    if env_ip:
+        print(f"⚠ BRIDGE_HOST_IP={env_ip} 是代理 TUN/回环等不可用地址，已忽略，改自动识别真实网卡")
+    return local_ip(), "auto"
+
+
+HOST_IP, HOST_IP_SOURCE = _resolve_host_ip()
+_host_ip_lock = threading.Lock()
+
+
+def _apply_host_ip(ip, source):
+    """全局切换对外 IP：状态页/RTSP/ONVIF/HLS/WebRTC 地址立即按新 IP 生成，
+    已启动的 ONVIF 服务同步更新（WS-Discovery 每次应答时读全局值）。
+    MediaMTX 的 WebRTC ICE 候选是启动脚本生成的，需重启桥接才跟上。"""
+    global HOST_IP, HOST_IP_SOURCE
+    with _host_ip_lock:
+        HOST_IP = ip
+        HOST_IP_SOURCE = source
+        os.environ["BRIDGE_HOST_IP"] = ip
+        for w in list(globals().get("workers") or []):
+            try:
+                w.onvif.host_ip = ip
+            except Exception:
+                pass
+    print(f"本机 IP 已切换为 {ip}（来源: {source}）：RTSP/ONVIF/HLS/WebRTC 地址已按新 IP 生成；"
+          "WebRTC ICE 候选需重启桥接后由启动脚本按保存的选择生成")
+
+
+def _web_set_host_ip(raw):
+    """状态页保存本机 IP 选择。空/auto = 清除保存、恢复自动识别。"""
+    ip = str(raw or "").strip()
+    if ip.lower() in ("", "auto"):
+        try:
+            if os.path.exists(_HOST_IP_FILE):
+                os.remove(_HOST_IP_FILE)
+        except Exception as e:
+            return {"ok": False, "message": f"清除保存的 IP 失败: {e}"}
+        # 环境变量可能已被 _apply_host_ip 改写成上次的选择，清掉后重新自动识别，
+        # 避免「恢复自动」又选回刚清除的那个 IP（重启后仍按 env/自动的原优先级）
+        os.environ.pop("BRIDGE_HOST_IP", None)
+        new_ip, source = local_ip(), "auto"
+        _apply_host_ip(new_ip, source)
+        return {"ok": True, "host_ip": new_ip,
+                "message": f"已恢复自动识别，本机 IP: {new_ip}（已排除代理 198.18 网段）"}
+    if not _valid_host_ip(ip):
+        return {"ok": False,
+                "message": "IP 不可用：请填真实局域网 IPv4（198.18/198.19 代理网段、127.x、169.254.x 不能选）"}
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(_HOST_IP_FILE)), exist_ok=True)
+        tmp = _HOST_IP_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(ip + "\n")
+        os.replace(tmp, _HOST_IP_FILE)
+    except Exception as e:
+        return {"ok": False, "message": f"保存 IP 失败（目录不可写？）: {e}"}
+    _apply_host_ip(ip, "saved")
+    return {"ok": True, "host_ip": ip,
+            "message": f"已保存，本机 IP 改为 {ip}：状态页与 RTSP/ONVIF/HLS/WebRTC 地址立即生效，"
+                       "重启后仍用这个 IP（WebRTC ICE 候选重启桥接后跟上）"}
 
 
 def _warn_port_conflicts():
@@ -1219,6 +1378,8 @@ def _web_state():
         "upgrade_login": upgrade,
         "login_error": login_error,
         "host_ip": HOST_IP,
+        "host_ip_source": HOST_IP_SOURCE,
+        "host_ip_candidates": host_ip_candidates(),
         "rtsp_port": RTSP_PORT,
         "warnings": warnings,
         "uptime": max(0.0, time.time() - started_at),
@@ -1313,7 +1474,7 @@ if WEB_ENABLED:
         start_web_server_thread(
             "0.0.0.0", WEB_PORT, _web_state, lambda: list(LOG_LINES),
             display_host=HOST_IP, login_handler=_web_login, logout_handler=_web_logout,
-            web_auth=WEB_AUTH,
+            host_ip_handler=_web_set_host_ip, web_auth=WEB_AUTH,
         )
         if WEB_AUTH.enabled:
             print(f"{_AUTH_NOTICE_TAG} 账号: {WEB_AUTH.user}（密码来源: {WEB_AUTH.password_source}）")

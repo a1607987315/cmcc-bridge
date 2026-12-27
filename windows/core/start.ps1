@@ -244,17 +244,48 @@ if ($MediaMtxExe) {
     $mtxDir = Split-Path -Parent $MediaMtxExe
     $useConfig = $configPath
     if (Test-Path $configPath) {
-        # 确定对外 IP（WebRTC ICE 用）：命令行 -HostIp > 环境变量 BRIDGE_HOST_IP > UDP 探测本机出口 IP
+        # 确定对外 IP（WebRTC ICE + 桥接全局地址）：命令行 -HostIp > 状态页保存的选择
+        # （runtime\host_ip.txt）> 环境变量 BRIDGE_HOST_IP > 自动识别。
+        # 自动识别枚举网卡并排除代理 TUN 的 198.18.0.0/15、回环、链路本地，
+        # 优先真实局域网（192.168 > 10 > 172.16/12）；代理劫持默认路由时
+        # UDP 出口探测会拿到 198.18.0.1，不能用。
         $advIp = $HostIp
+        if (-not $advIp) {
+            $savedIpFile = Join-Path $runtimeDir "host_ip.txt"
+            if (Test-Path $savedIpFile) {
+                try { $advIp = (Get-Content $savedIpFile -TotalCount 1 -Encoding UTF8).Trim() } catch { $advIp = "" }
+            }
+        }
         if (-not $advIp) { $advIp = $env:BRIDGE_HOST_IP }
+        if ($advIp -match '^(198\.(18|19)\.|127\.|169\.254\.|0\.)') {
+            Write-Host ("对外 IP {0} 是代理 TUN/回环等不可用地址，已忽略，改自动识别真实网卡" -f $advIp) -ForegroundColor Yellow
+            $advIp = ""
+        }
         if (-not $advIp) {
             try {
-                $u = New-Object System.Net.Sockets.UdpClient
-                $u.Connect("223.5.5.5", 80)
-                $advIp = $u.Client.LocalEndPoint.Address.ToString()
-                $u.Close()
+                $probeIp = ""
+                try {
+                    $u = New-Object System.Net.Sockets.UdpClient
+                    $u.Connect("223.5.5.5", 80)
+                    $probeIp = $u.Client.LocalEndPoint.Address.ToString()
+                    $u.Close()
+                } catch { }
+                $cands = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+                    Where-Object { $_.IPAddress -notmatch '^(198\.(18|19)\.|127\.|169\.254\.|0\.)' } |
+                    ForEach-Object { $_.IPAddress } | Select-Object -Unique)
+                $advIp = $cands | Sort-Object -Property @{Expression = {
+                    $p = $_.Split('.') | ForEach-Object { [int]$_ }
+                    $score = 50
+                    if ($p[0] -eq 192 -and $p[1] -eq 168) { $score = 100 }
+                    elseif ($p[0] -eq 10) { $score = 90 }
+                    elseif ($p[0] -eq 172 -and $p[1] -ge 16 -and $p[1] -le 31) { $score = 80 }
+                    elseif ($p[0] -eq 100 -and $p[1] -ge 64 -and $p[1] -le 127) { $score = 40 }
+                    if ($_ -eq $probeIp) { $score += 10 }
+                    -$score
+                }} | Select-Object -First 1
             } catch { $advIp = "" }
         }
+        if ($advIp) { $env:BRIDGE_HOST_IP = $advIp }
         # 始终生成临时配置：基础 mediamtx.yml 里 webrtcIPsFromInterfaces=true（独立启动也能用），
         # 这里按需替换端口，并在探测到真实 IP 时改成 false + [IP]，只发布该 IP 避免 ICE 选错网卡灰屏。
         # 探测不到 IP 时保留 true（自动收集），保证两项不会同时为空，不改动原文件。
@@ -314,7 +345,9 @@ $env:CMCC_PASSWORD = $Password
 if (-not $useExe) { $env:CMCC_PROJECT = $ProjectDir }
 $env:CMCC_CAM_INDEX = ($CamIndex -join ",")
 $env:CMCC_RUN_DIR = $runtimeDir
-if ($HostIp) { $env:BRIDGE_HOST_IP = $HostIp }
+# 对外 IP：-HostIp 显式指定最高优先；否则用上方确定的（保存选择/env/自动识别），
+# 桥接与 MediaMTX ICE 共用同一个。没走 MediaMTX 分支时桥接自己读保存文件/自动识别。
+if ($HostIp) { $env:BRIDGE_HOST_IP = $HostIp } elseif ($advIp) { $env:BRIDGE_HOST_IP = $advIp }
 if ($WebPort -gt 0) { $env:BRIDGE_WEB_PORT = "$WebPort" }
 if ($OnvifPort -gt 0) { $env:BRIDGE_ONVIF_PORT = "$OnvifPort" }
 if ($RtspPort -gt 0) { $env:BRIDGE_RTSP_PORT = "$RtspPort" }
