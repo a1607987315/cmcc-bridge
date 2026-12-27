@@ -963,7 +963,7 @@ def _token_info():
             "camera_count": len(cam_list),
             "cameras": cam_list,
             "cache_file": TOKEN_CACHE,
-            "cache_writable": os.path.isfile(TOKEN_CACHE),
+            "cache_writable": os.access(os.path.dirname(TOKEN_CACHE) or ".", os.W_OK),
         })
         return info
     try:
@@ -1005,6 +1005,7 @@ def _needs_upgrade_login():
 
 
 def _web_state():
+    if logged_in and cameras and not workers: print("状态检查发现已登录但无 worker，补启动推流"); threading.Thread(target=_start_streaming, daemon=True).start()
     cams = [w.status() for w in workers]
     ready = bool(logged_in and auth is not None and bool(cameras))
     upgrade = _needs_upgrade_login()
@@ -1059,7 +1060,7 @@ def _web_login(phone, password):
     _last_web_login_ts = now
     with login_lock:
         if logged_in and auth is not None and cameras and not _needs_upgrade_login():
-            return {"ok": True, "message": "已经登录，无需重复登录"}
+            print("已登录但 worker 未启动，补启动推流"); threading.Thread(target=_start_streaming, daemon=True).start(); return {"ok": True, "message": "已经登录，已补启动推流"}
         print("状态页提交登录请求，开始登录和家亲...")
         if not perform_login(phone, password):
             return {"ok": False, "message": last_login_error or "登录失败，请检查账号密码"}
