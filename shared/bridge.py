@@ -11,6 +11,10 @@ import time
 import socket
 import threading
 import collections
+import hashlib
+import hmac
+import base64
+import struct
 
 # 强制 UTF-8 输出，避免中文在 GBK 终端乱码
 if hasattr(sys.stdout, "reconfigure"):
@@ -179,6 +183,13 @@ _legacy_cache = False       # 当前登录态是否来自旧版单摄像头缓�
 _logged_out = False         # 用户在状态页点了“退出登录”：清空 token 后不自动重登，等网页重新登录
 _no_token_streak = 0        # 连续登录但云端全部下发空 jwtoken 的次数（熔断：避免无限重登空转）
 _token_starved = False      # 熔断标志：云端持续不给 token（多为设备离线/分享设备），暂停自动重登
+_token_starved_since = 0.0  # 熔断开始时间；到期自动解除并重试一次，不再永久卡死等手动处理
+# 熔断自恢复间隔（秒，默认 30 分钟）：设备恢复在线后最迟半小时自动重试；
+# 设 BRIDGE_TOKEN_STARVED_RETRY_SEC=0 可关闭自恢复（保持旧行为，手动重新登录才恢复）
+try:
+    TOKEN_STARVED_RETRY_SEC = max(0, int(os.getenv("BRIDGE_TOKEN_STARVED_RETRY_SEC", "1800")))
+except ValueError:
+    TOKEN_STARVED_RETRY_SEC = 1800
 _cache_lock = threading.Lock()   # token_cache.json 写入/清空互斥
 _port_by_mac = {}           # mac_id -> 实际绑定成功的 ONVIF 端口（重登后尽量沿用，地址不变）
 
@@ -200,6 +211,126 @@ def _resolve_token_cache():
 
 TOKEN_CACHE = _resolve_token_cache()
 LOGIN_COOLDOWN = 60          # 两次完整登录之间的最小间隔（秒）
+
+# ── 网页登录凭据加密保存（token 过期/重启后自动重登）──
+# 状态页登录成功后，把账号密码加密存到 token 缓存同目录的 cred_web.enc，
+# 种子 cred_web.seed 同目录生成（均 0600）。明文不落盘；但种子与密文同目录，
+# 这只防随手查看/误传单个文件，不是强安全（与 token_cache.json 同级保护）。
+# 退出登录会同时删除这两个文件。设 BRIDGE_SAVE_WEB_CREDS=0 可关闭保存。
+SAVE_WEB_CREDS = os.getenv("BRIDGE_SAVE_WEB_CREDS", "1") != "0"
+_CRED_DIR = os.path.dirname(os.path.abspath(TOKEN_CACHE)) or RUN_DIR
+WEB_CRED_FILE = os.getenv("BRIDGE_WEB_CRED_FILE") or os.path.join(_CRED_DIR, "cred_web.enc")
+WEB_CRED_SEED = os.getenv("BRIDGE_WEB_CRED_SEED") or os.path.join(_CRED_DIR, "cred_web.seed")
+
+
+def _cred_keystream(key, nonce, length):
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out.extend(hmac.new(key, nonce + struct.pack(">Q", counter), hashlib.sha256).digest())
+        counter += 1
+    return bytes(out[:length])
+
+
+def _cred_encrypt(plain, seed, iterations=200000):
+    """与 cred_tool.py 相同格式（PBKDF2 + HMAC 流加密 + encrypt-then-MAC）。"""
+    salt, nonce = os.urandom(16), os.urandom(16)
+    key = hashlib.pbkdf2_hmac("sha256", seed, salt, iterations, dklen=32)
+    ct = bytes(a ^ b for a, b in zip(plain, _cred_keystream(key, nonce, len(plain))))
+    tag = hmac.new(key, b"TAG" + nonce + ct, hashlib.sha256).digest()
+    b64 = lambda b: base64.b64encode(b).decode("ascii")
+    return {"v": 1, "iter": iterations, "salt": b64(salt), "nonce": b64(nonce),
+            "ct": b64(ct), "tag": b64(tag)}
+
+
+def _cred_decrypt(obj, seed):
+    if obj.get("v") != 1:
+        raise ValueError("不支持的凭据格式版本")
+    salt = base64.b64decode(obj["salt"])
+    nonce = base64.b64decode(obj["nonce"])
+    ct = base64.b64decode(obj["ct"])
+    tag = base64.b64decode(obj["tag"])
+    key = hashlib.pbkdf2_hmac("sha256", seed, salt, int(obj.get("iter", 200000)), dklen=32)
+    expect = hmac.new(key, b"TAG" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expect):
+        raise ValueError("凭据校验失败")
+    return bytes(a ^ b for a, b in zip(ct, _cred_keystream(key, nonce, len(ct))))
+
+
+def save_web_creds(phone, password):
+    """网页登录成功后加密保存账号密码，供 token 过期/重启后自动重登。失败不影响运行。"""
+    if not SAVE_WEB_CREDS or not phone or not password:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(WEB_CRED_FILE)), exist_ok=True)
+        if os.path.exists(WEB_CRED_SEED):
+            with open(WEB_CRED_SEED, "rb") as f:
+                seed = f.read()
+            if len(seed) < 16:
+                seed = os.urandom(32)
+                with open(WEB_CRED_SEED, "wb") as f:
+                    f.write(seed)
+        else:
+            seed = os.urandom(32)
+            with open(WEB_CRED_SEED, "wb") as f:
+                f.write(seed)
+        plain = json.dumps({"phone": phone, "password": password},
+                           ensure_ascii=False).encode("utf-8")
+        tmp = WEB_CRED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_cred_encrypt(plain, seed), f, ensure_ascii=False, indent=2)
+        os.replace(tmp, WEB_CRED_FILE)   # 原子替换，写一半断电不损坏旧文件
+        for p in (WEB_CRED_SEED, WEB_CRED_FILE):
+            try:
+                os.chmod(p, 0o600)
+            except Exception:
+                pass
+        print("账号密码已加密保存到本地（token 过期/重启后可自动重登；退出登录会删除）")
+    except Exception as e:
+        print(f"加密保存账号密码失败（不影响本次运行，token 过期后需手动重登）: {e}")
+
+
+def load_web_creds():
+    """读取加密保存的网页登录凭据，返回 (phone, password)；无/损坏返回 ("", "")。"""
+    try:
+        if not (os.path.exists(WEB_CRED_FILE) and os.path.exists(WEB_CRED_SEED)):
+            return "", ""
+        with open(WEB_CRED_SEED, "rb") as f:
+            seed = f.read()
+        with open(WEB_CRED_FILE, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        c = json.loads(_cred_decrypt(obj, seed).decode("utf-8"))
+        return str(c.get("phone") or ""), str(c.get("password") or "")
+    except Exception as e:
+        print(f"读取加密保存的账号密码失败（忽略，可在状态页重新登录）: {e}")
+        return "", ""
+
+
+def clear_web_creds():
+    """退出登录时删除加密保存的凭据，避免之后又自动重登。"""
+    for p in (WEB_CRED_FILE, WEB_CRED_SEED):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception as e:
+            print(f"删除保存的凭据文件失败 {p}: {e}")
+
+
+def _maybe_recover_starved():
+    """熔断到期自恢复：解除熔断并允许重试一次。返回是否刚解除。
+    streak 预置为 2：若本次重试云端仍不下发 token，一次就重新熔断并重新计时，
+    不会变成每 20 秒重登一次的空转。手动网页登录不受此影响（perform_login 清零）。"""
+    global _token_starved, _token_starved_since, _no_token_streak
+    if not _token_starved or TOKEN_STARVED_RETRY_SEC <= 0:
+        return False
+    if time.time() - _token_starved_since < TOKEN_STARVED_RETRY_SEC:
+        return False
+    _token_starved = False
+    _token_starved_since = 0.0
+    _no_token_streak = 2
+    print(f"熔断已满 {TOKEN_STARVED_RETRY_SEC // 60} 分钟，自动解除并重试取流/重登一次"
+          "（设备恢复在线后可自愈；仍无 token 会重新熔断）")
+    return True
 RELOGIN_ON_FAIL = 2          # 连续取流失败达到这个次数才考虑重登
 fail_streak = 0
 last_login_ts = 0.0
@@ -605,8 +736,11 @@ def _sync_workers():
 def do_login(record=True):
     """完整登录一次，刷新所有 token 和摄像头列表。返回是否成功。"""
     global auth, cameras, last_login_ts, fail_streak, logged_in, last_login_error, _legacy_cache, _logged_out
-    global _no_token_streak, _token_starved
+    global _no_token_streak, _token_starved, _token_starved_since
     last_login_error = ""
+    if record:
+        # 尝试开始就占冷却：失败也记，避免密码错误/云端异常时高频重试触发风控
+        last_login_ts = time.time()
     new_auth = HJQAuth(PHONE, PASSWORD)
     if not new_auth.login():
         last_login_error = "登录失败：手机号或密码不对"
@@ -621,10 +755,23 @@ def do_login(record=True):
         last_login_error = "账号下没找到摄像头"
         print("账号下没找到摄像头")
         return False
+    new_cameras = _stable_sort_cameras(cams)
+    if not any(c.jwtoken for c in new_cameras) and auth is not None \
+            and any(getattr(c, "jwtoken", "") for c in cameras):
+        # 强制/自动重登时云端没下发 token，但旧 token 还在手里：保留旧登录态继续推流，
+        # 不要用空 token 覆盖掉正在工作的状态（计数熔断逻辑走下面统一处理）
+        print("⚠ 本次重登云端未下发 jwtoken，保留旧 token 继续推流")
+        _no_token_streak += 1
+        if _no_token_streak >= 3 and not _token_starved:
+            _token_starved = True
+            _token_starved_since = time.time()
+            last_login_error = ("云端连续多次未下发取流 token：请检查摄像头是否在线、"
+                                "是否为分享设备（需用设备主人账号），或在状态页强制重新登录")
+            print(f"⛔ 云端持续不下发 token，已暂停自动重登，"
+                  f"{TOKEN_STARVED_RETRY_SEC // 60} 分钟后自动重试（也可状态页强制重新登录）")
+        return False
     auth = new_auth
-    cameras = _stable_sort_cameras(cams)
-    if record:
-        last_login_ts = time.time()
+    cameras = new_cameras
     fail_streak = 0
     logged_in = True
     _logged_out = False
@@ -637,6 +784,7 @@ def do_login(record=True):
             print("已拿到有效 jwtoken，恢复自动重登")
         _no_token_streak = 0
         _token_starved = False
+        _token_starved_since = 0.0
     else:
         # 账号密码正确、设备列表也有，但云端一台 jwtoken 都不下发。
         # 这通常是设备离线 / 分享设备 / 云端不下发取流权限，重登改变不了结果，
@@ -645,10 +793,12 @@ def do_login(record=True):
         print(f"⚠ 云端下发的 jwtoken 为空，本次登录取不到流（连续第 {_no_token_streak} 次）")
         if _no_token_streak >= 3 and not _token_starved:
             _token_starved = True
+            _token_starved_since = time.time()
             last_login_error = ("云端连续多次未下发取流 token：请检查摄像头是否在线、"
-                                "是否为分享设备（需用设备主人账号），或在状态页重新登录")
+                                "是否为分享设备（需用设备主人账号），或在状态页强制重新登录")
             print("⛔ 云端持续不下发 token，已暂停自动重登（避免空转和频繁顶掉手机 App）。"
-                  "请检查设备在线状态 / 是否分享设备；修好后点状态页重新登录即可恢复。")
+                  f"请检查设备在线状态 / 是否分享设备；{TOKEN_STARVED_RETRY_SEC // 60} 分钟后"
+                  "会自动重试，也可点状态页强制重新登录立即恢复。")
     return True
 
 
@@ -676,9 +826,9 @@ def _raw_live_request(cam):
 
 def get_live_url_safe(worker, max_retry=6):
     """取某台摄像头的流地址。仅在确认 token 错误、且距上次登录超过冷却时间时才重登，避免高频登录触发风控。"""
-    global fail_streak, last_login_ts, logged_in, last_login_error
-    # 云端持续不下发 token 时不再重登空转：直接失败退出，等用户处理设备/账号问题
-    if _token_starved:
+    global fail_streak, last_login_ts, logged_in, last_login_error, _no_token_streak
+    # 云端持续不下发 token 时不再重登空转；熔断到期则自动解除重试一次（设备恢复可自愈）
+    if _token_starved and not _maybe_recover_starved():
         worker.last_error = "云端未下发取流 token（设备离线/分享设备？），已暂停自动重登"
         return None
     for attempt in range(1, max_retry + 1):
@@ -688,6 +838,7 @@ def get_live_url_safe(worker, max_retry=6):
         result, err = _raw_live_request(cam)
         if result:
             fail_streak = 0
+            _no_token_streak = 0   # 取流成功说明 token 有效，清掉熔断计数
             worker.last_live_ok_ts = time.time()
             worker.last_error = ""
             save_token_cache()  # 取流成功说明这套 token 有效，刷新缓存
@@ -748,15 +899,20 @@ def get_live_url_safe(worker, max_retry=6):
     return None
 
 
-def perform_login(phone, password, record=True):
-    """用指定账号密码登录（启动流程与状态网页登录共用）；失败时恢复原账号。"""
-    global PHONE, PASSWORD, _no_token_streak, _token_starved
+def perform_login(phone, password, record=True, save=False):
+    """用指定账号密码登录（启动流程与状态网页登录共用）；失败时恢复原账号。
+    save=True（状态页登录）时成功后加密保存凭据，token 过期/重启后可自动重登；
+    成功后 PHONE/PASSWORD 保留在内存，取流/保活发现 token 过期会直接自动重登。"""
+    global PHONE, PASSWORD, _no_token_streak, _token_starved, _token_starved_since
     old_phone, old_pass = PHONE, PASSWORD
     PHONE, PASSWORD = phone, password
     # 用户主动（网页）登录：清掉熔断，给一次全新机会；若本次云端仍不给 token，do_login 会重新计数
     _no_token_streak = 0
     _token_starved = False
+    _token_starved_since = 0.0
     if do_login(record=record):
+        if save:
+            save_web_creds(phone, password)
         return True
     PHONE, PASSWORD = old_phone, old_pass
     return False
@@ -770,6 +926,22 @@ def keepalive_loop():
     while True:
         time.sleep(20)
         if _token_starved:
+            if not _maybe_recover_starved():
+                continue
+            # 熔断到期：有保存的账号密码就自动重登一次；没有就亮出登录卡等手动强制重登
+            if PHONE and PASSWORD and not _logged_out:
+                if time.time() - last_login_ts >= LOGIN_COOLDOWN:
+                    print("熔断到期，自动重新登录...")
+                    with login_lock:
+                        if do_login() and not _token_starved:
+                            print("熔断自恢复：重新登录成功")
+                            threading.Thread(target=_start_streaming, daemon=True).start()
+                        else:
+                            print("熔断自恢复：重新登录未拿到 token，等待下次自动重试或手动强制重登")
+                continue
+            if not (PHONE and PASSWORD):
+                logged_in = False
+                last_login_error = "云端此前未下发取流 token 且本地没有保存账号密码，请在状态页强制重新登录"
             continue
         try:
             if not logged_in and not (PHONE and PASSWORD):
@@ -900,6 +1072,13 @@ def _start_streaming():
 print("启动桥接...")
 print(f"本机 IP: {HOST_IP}")
 _warn_port_conflicts()
+if not (PHONE and PASSWORD):
+    # 环境变量没给账号密码时，读状态页登录时加密保存的凭据：
+    # token 缓存有效就先用缓存（不登录防风控），过期后靠这份凭据自动重登
+    _saved_phone, _saved_pass = load_web_creds()
+    if _saved_phone and _saved_pass:
+        PHONE, PASSWORD = _saved_phone, _saved_pass
+        print("已读取本地加密保存的账号密码（token 过期时可自动重登）")
 _cached = load_token_cache()
 if _cached:
     # 直接用缓存的 token，不登录、不触发风控
@@ -1014,8 +1193,12 @@ def _web_state():
         login_error = "检测到旧版单摄像头缓存（只启用了 1 台）；请输入账号密码登录一次，以启用账号下全部摄像头"
     warnings = []
     if _token_starved:
+        _remain = max(0, TOKEN_STARVED_RETRY_SEC - int(time.time() - _token_starved_since)) \
+            if TOKEN_STARVED_RETRY_SEC > 0 else 0
+        _auto = f"约 {_remain // 60 + 1} 分钟后会自动重试" if _remain else "可手动强制重新登录"
         warnings.append("云端连续多次未下发取流 token，已暂停自动重登。常见原因：摄像头离线、或该设备是分享设备"
-                        "（需用设备主人账号登录）。请在手机 App 确认设备在线 / 账号归属，修好后点右上角「退出登录」再重新登录")
+                        f"（需用设备主人账号登录）。请在手机 App 确认设备在线 / 账号归属；{_auto}，"
+                        "也可直接在下方输入账号密码强制重新登录（不用先退出）")
     if cams:
         if any(c.get("rtsp_port_conflict") for c in cams):
             warnings.append(f"RTSP 端口 {RTSP_PORT} 被其它程序占用（不是 MediaMTX），已降级为 MJPEG 模式（仅视频、无音频）；"
@@ -1045,8 +1228,15 @@ def _web_state():
     }
 
 
+def _streaming_ok():
+    return bool(workers) and all(w.relay.alive() for w in workers)
+
+
 def _web_login(phone, password):
-    """状态网页提交的登录：登录成功把 token 写入本地缓存，并启动所有已选摄像头的推流/ONVIF。"""
+    """状态网页提交的登录（强制重登）：只要用户提交账号密码就真的重新登录换新 token，
+    不再因 logged_in=True 直接返回——旧 token 可能已过期但标志还没清，那样输对密码也换不掉。
+    唯一例外：刚登录完且推流正常、还在 60 秒冷却内时不重复登录防风控。
+    登录成功把 token 写入本地缓存、账号密码加密保存，并启动所有已选摄像头的推流/ONVIF。"""
     global last_login_error, _last_web_login_ts
     phone = str(phone or "").strip()
     password = str(password or "")
@@ -1059,10 +1249,12 @@ def _web_login(phone, password):
         return {"ok": False, "message": "操作太频繁，请 5 秒后再试"}
     _last_web_login_ts = now
     with login_lock:
-        if logged_in and auth is not None and cameras and not _needs_upgrade_login():
-            print("已登录但 worker 未启动，补启动推流"); threading.Thread(target=_start_streaming, daemon=True).start(); return {"ok": True, "message": "已经登录，已补启动推流"}
-        print("状态页提交登录请求，开始登录和家亲...")
-        if not perform_login(phone, password):
+        if logged_in and auth is not None and cameras and _streaming_ok() \
+                and time.time() - last_login_ts < LOGIN_COOLDOWN:
+            wait = int(LOGIN_COOLDOWN - (time.time() - last_login_ts)) + 1
+            return {"ok": True, "message": f"已登录且推流正常，登录冷却中（{wait} 秒后可强制重新登录）"}
+        print("状态页提交登录请求，强制重新登录和家亲...")
+        if not perform_login(phone, password, save=True):
             return {"ok": False, "message": last_login_error or "登录失败，请检查账号密码"}
     sel = select_cameras(cameras)
     print(f"网页登录成功，账号下共 {len(cameras)} 台摄像头，启用 {len(sel)} 台")
@@ -1079,7 +1271,8 @@ def _web_logout():
     文件本身保留（Docker 是单文件挂载，删文件会让容器重启失败）；清空后不会自动用保存的账号重登，
     等用户在状态页重新输入账号密码登录，登录时重新拉取摄像头列表（新增的摄像头就会被一起启用）。"""
     global auth, cameras, logged_in, last_login_error, fail_streak, _legacy_cache
-    global _logged_out, _last_web_logout_ts
+    global _logged_out, _last_web_logout_ts, PHONE, PASSWORD
+    global _no_token_streak, _token_starved, _token_starved_since
     now = time.time()
     if now - _last_web_logout_ts < 2:
         return {"ok": False, "message": "操作太频繁，请 2 秒后再试"}
@@ -1092,6 +1285,11 @@ def _web_logout():
         last_login_error = ""
         fail_streak = 0
         _legacy_cache = False
+        _no_token_streak = 0
+        _token_starved = False
+        _token_starved_since = 0.0
+        PHONE, PASSWORD = "", ""   # 内存凭据也清掉，退出后绝不自动重登（重启按环境变量/保存文件重新加载）
+        clear_web_creds()
         with _stream_lock:
             old = list(workers)
             workers.clear()

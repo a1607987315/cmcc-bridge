@@ -147,9 +147,9 @@ _PAGE = r"""<!DOCTYPE html>
   <div id="warnBox" class="warnbox" style="display:none"></div>
 
   <div class="card" id="loginCard" style="display:none; margin-bottom:14px">
-    <h2>登录和家亲 / 移动爱家（本机还没有 token 或需要刷新摄像头列表时）</h2>
-    <div class="hint" style="margin-top:0;margin-bottom:10px">输入手机号和密码登录一次，成功后 token 会保存到本地（含账号下所有摄像头），以后启动自动使用缓存，不用再填。</div>
-    <div class="hint" style="margin-top:0;margin-bottom:10px">账号下新增了摄像头 / 想刷新摄像头列表：先点右上角「退出登录 / 清空 token」，再在这里重新登录即可（不需要删除 token_cache.json）。</div>
+    <h2>登录和家亲 / 移动爱家（强制重新登录）</h2>
+    <div class="hint" style="margin-top:0;margin-bottom:10px">输入手机号和密码登录一次，成功后 token 会保存到本地（含账号下所有摄像头），账号密码加密保存到本地，token 过期或重启后会自动重新登录，不用再填。退出登录会删除保存的凭据。</div>
+    <div class="hint" style="margin-top:0;margin-bottom:10px">已登录但不推流 / token 过期 / 新增了摄像头：直接在这里输入账号密码强制重新登录即可，不用先点退出（不需要删除 token_cache.json）。</div>
     <div class="loginbox">
       <input id="loginPhone" type="tel" inputmode="numeric" placeholder="手机号" autocomplete="username">
       <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password">
@@ -271,7 +271,11 @@ function render(d){
   const cams = d.cameras || [];
   const need = !!d.need_login;
   const pill = $("pill"), txt = $("pillText");
-  $("loginCard").style.display = need ? "block" : "none";
+  // 强制重登入口：未登录、或已登录但没摄像头/推流不正常/有警告时都显示，不用先退出
+  const showLogin = need || !cams.length || cams.some(function(c){ return !c.stream_ok; })
+    || (d.warnings || []).length > 0;
+  $("loginCard").style.display = showLogin ? "block" : "none";
+  $("loginBtn").textContent = d.logged_in ? "强制重新登录" : "登录并保存";
   $("logoutBtn").style.display = d.logged_in ? "inline-block" : "none";
   $("lockBtn").style.display = d.auth_required ? "inline-block" : "none";
   const warns = d.warnings || [];
@@ -284,6 +288,9 @@ function render(d){
     wb.style.display = "none";
   }
   const lm = $("loginMsg");
+  if (showLogin && !need && d.login_error && !lm.dataset.busy && !lm.dataset.done) {
+    lm.textContent = d.login_error; lm.className = "hint err";
+  }
   if (need) {
     if (d.login_error && !lm.dataset.busy && !lm.dataset.done) { lm.textContent = d.login_error; lm.className = "hint err"; }
     if (cams.length) {

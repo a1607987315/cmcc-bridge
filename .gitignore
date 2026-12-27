@@ -1,0 +1,14 @@
+# 凭据与运行数据：绝不提交
+.env
+docker/.env
+docker/data/
+data/
+token_cache*.json
+web_password.txt
+cred.enc
+cred.seed
+cred.dat
+cred_web.enc
+cred_web.seed
+*.bak-*
+__pycache__/
