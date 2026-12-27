@@ -1,4 +1,7 @@
 rtspAddress: :8554
+# 强制 RTSP 读取走 TCP（interleaved），避免 EasyNVR / MiBee NVR 默认 UDP 拉流时
+# 丢包导致的 "disconnected-connect abort"、断流与录像空洞；手拉流用 VLC 也要选 TCP
+rtspTransports: [tcp]
 # 关闭用不到的 RTMP（:1935），减少常驻协议栈开销；HLS(:8888)/WebRTC(:8889) 保留给状态页预览链接
 rtmp: false
 hlsAddress: :8888

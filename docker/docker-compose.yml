@@ -54,6 +54,9 @@ services:
       BRIDGE_FFMPEG_THREADS: ${BRIDGE_FFMPEG_THREADS:-2}
       # 编码预设（默认 veryfast 与旧版一致先保出画；出画后想省 CPU 可设 ultrafast 逐项验证）
       BRIDGE_FFMPEG_PRESET: ${BRIDGE_FFMPEG_PRESET:-veryfast}
+      # 关闭 x264 slice 多线程（每帧 1 slice），兼容 MiBee NVR 等纯 Go MP4 封装录像机，
+      # 避免录像回放/下载出现半屏绿块与马赛克
+      BRIDGE_FFMPEG_X264_PARAMS: ${BRIDGE_FFMPEG_X264_PARAMS:-slices=1:sliced-threads=0}
       # 输出缩放（默认 1280:720，与 Windows 一致）：源流 2304x1296 是 H.264 Level 5.0，
       # 不缩到 720p 时浏览器 WebRTC 预览（8889）会灰屏/无画面；要保留源分辨率可设 none
       BRIDGE_FFMPEG_SCALE: ${BRIDGE_FFMPEG_SCALE:-1280:720}
@@ -65,9 +68,9 @@ services:
       BRIDGE_VIDEO_MODE: ${BRIDGE_VIDEO_MODE:-transcode}
       # 恒定帧率（默认 15：补帧填空洞，录像合并时长才对；设 0=不限帧旧行为）
       BRIDGE_FFMPEG_FPS: ${BRIDGE_FFMPEG_FPS:-15}
-      # 关键帧间隔（默认 30，与旧版一致；15fps 下设 15 可让每 1 秒一个 IDR，
-      # 缩短 EasyNVR/监控墙接入时的首帧等待，代价是码率略高）
-      BRIDGE_FFMPEG_GOP: ${BRIDGE_FFMPEG_GOP:-30}
+      # 关键帧间隔（默认 15，15fps 下每 1 秒一个 IDR，NVR 断流重连后最多等 1 秒恢复录像，
+      # 减少录像时间轴上的几秒空洞；想更省码率可设 30）
+      BRIDGE_FFMPEG_GOP: ${BRIDGE_FFMPEG_GOP:-15}
       # 码率控制（默认 crf 20 / maxrate 6M / bufsize 12M，与旧版一致）。
       # 老盒子 UDP 接收缓冲小，码率太高会每秒溢出丢包→丢参考帧只剩关键帧；
       # 出画卡可设 CRF=28、MAXRATE=1200k、BUFSIZE=2400k 压低包量

@@ -1,5 +1,12 @@
 # cmcc-bridge 修复版更新说明（2026-12-20）
 
+## v1.0.4（2026-12-27）NVR 录像兼容：绿屏 / 断连 abort / 时间轴空洞
+
+- 修复 MiBee NVR（蜂录）等纯 Go MP4 封装录像机回放/下载半屏绿块+马赛克：`-tune zerolatency` + 多线程默认每帧切 2 个 slice，纯 Go muxer + WebCodecs 解不全会丢色度平面。现默认 `BRIDGE_FFMPEG_X264_PARAMS=slices=1:sliced-threads=0`（每帧 1 slice）；已实测确认绿屏消失。旧录像文件已损坏，需删除后重新录制。
+- 修复 NVR 偶发 `[disconnected]disconnected-connect abort!`：`shared/mediamtx.yml` 新增 `rtspTransports: [tcp]`，强制所有 RTSP 客户端走 TCP（interleaved），避免 UDP 丢包/防火墙/RTSP ALG 导致断连。VLC 手拉流可用 `--rtsp-tcp`。
+- 减少 EasyNVR 录像时间轴几秒空洞：默认关键帧间隔 `BRIDGE_FFMPEG_GOP` 从 30 改为 15（15fps 下每 1 秒一个 IDR），断流重连最多等 1 秒恢复出画/录像；想更省码率可设回 30。
+- Windows `windows/core/start.ps1`、Docker `docker/docker-compose.yml`、`docker/.env.example` 与 `使用说明.md`（FAQ 13）同步更新；重启桥接生效，Docker 需重新构建镜像。若源流本身中断仍有空洞，可降码率 `BRIDGE_FFMPEG_CRF=28`、`BRIDGE_FFMPEG_MAXRATE=1200k`。
+
 ## v1.0.3（2026-12-27）强制重登报错修复 / 录像合并快放丢段修复
 
 - 修复强制重新登录报 `name 'mac' is not defined`：重登后同步 worker 列表时字典推导用了未定义变量，登录本身成功但同步中断。改为按摄像头 mac_id 建索引（无 mac_id 的跳过）。

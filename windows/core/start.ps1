@@ -363,6 +363,12 @@ if (-not $env:BRIDGE_VIDEO_MODE) { $env:BRIDGE_VIDEO_MODE = "transcode" }
 if (-not $env:BRIDGE_FFMPEG_PRESET) { $env:BRIDGE_FFMPEG_PRESET = "veryfast" }
 if (-not $env:BRIDGE_FFMPEG_FPS) { $env:BRIDGE_FFMPEG_FPS = "15" }
 if (-not $env:BRIDGE_AUDIO) { $env:BRIDGE_AUDIO = "aac" }
+# 关键帧间隔默认 15（15fps 下每 1 秒一个 IDR）：源流抖动断连后，NVR 重连最多等 1 秒就能
+# 继续出画/录像，减少录像时间轴上的几秒空洞；想更省码率可设 BRIDGE_FFMPEG_GOP=30
+if (-not $env:BRIDGE_FFMPEG_GOP) { $env:BRIDGE_FFMPEG_GOP = "15" }
+# -tune zerolatency + 多线程默认会把每帧切成 2 个 slice；MiBee NVR 等纯 Go MP4 封装录像机
+# 对多 slice 敏感，回放/下载会出现半屏绿块+马赛克。默认关闭 slice 多线程，兼容优先。
+if (-not $env:BRIDGE_FFMPEG_X264_PARAMS) { $env:BRIDGE_FFMPEG_X264_PARAMS = "slices=1:sliced-threads=0" }
 if (-not $env:BRIDGE_WATCHDOG_NO_FRAME_SEC) { $env:BRIDGE_WATCHDOG_NO_FRAME_SEC = "30" }
 # 状态页访问登录：可用 BRIDGE_WEB_USER / BRIDGE_WEB_PASSWORD 覆盖；
 # 密码留空时首次启动自动生成并保存到 windows\runtime\web_password.txt
