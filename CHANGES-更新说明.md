@@ -1,5 +1,12 @@
 # cmcc-bridge 修复版更新说明（2026-12-20）
 
+## v1.0.3（2026-12-27）强制重登报错修复 / 录像合并快放丢段修复
+
+- 修复强制重新登录报 `name 'mac' is not defined`：重登后同步 worker 列表时字典推导用了未定义变量，登录本身成功但同步中断。改为按摄像头 mac_id 建索引（无 mac_id 的跳过）。
+- 修复预览正常、NVR（如 MiBee）合并录像却快放/显示不全：云端 FLV 时间戳会跳变/压缩、帧成串到达或成段缺失，照源时间戳推流时帧数与真实时长对不上，按帧数合并就快放丢段。现在 ffmpeg 输入改用本机到达时间打时间戳（`BRIDGE_WALLCLOCK_TS=0` 可关），转码默认恒定 15fps（fps 滤镜补帧填空洞、丢多余帧，输出锁定 CFR；`BRIDGE_FFMPEG_FPS=0` 恢复不限帧，设其它值改帧率）。copy 直通改为原样保留时间戳不复制/丢帧。ffmpeg 快速退出时仍自动回退旧版安全参数（不限帧/源时间戳）。
+- 注意：已有的旧录像文件不会变好，新录像从更新后开始正常；启动瞬间首批帧成串到达会有约半秒时长压缩，属一次性。Docker/Windows 默认帧率同步改为 15，.env 里显式写了 `BRIDGE_FFMPEG_FPS=0` 的需改掉或删掉才生效。
+- 部署注意：Docker 更新后需 docker compose up -d --build --force-recreate 重建镜像；Windows 覆盖 shared/ 后重新生成 exe 或直接跑源码。不要提交 .env、data/ 或任何凭据文件。
+
 ## v1.0.2（2026-12-27）状态页选择本机 IP / 自动识别排除代理网段
 
 - 状态页「基本信息」新增本机 IP 选择：下拉列出本机网卡 IPv4（也可手动填），点「保存 IP」后全局使用——状态页显示、每台摄像头的 RTSP / ONVIF / HLS / WebRTC 地址、ONVIF 服务与 WS-Discovery 应答立即按新 IP 生成；选择保存到 token 缓存同目录 host_ip.txt，重启不丢，Docker/Windows 启动脚本也会读它生成 MediaMTX 的 WebRTC ICE 候选（ICE 需重启桥接后跟上）。选「自动识别」保存则清除保存、恢复自动。

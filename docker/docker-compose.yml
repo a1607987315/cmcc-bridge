@@ -63,8 +63,8 @@ services:
       # ffprobe 先打开地址会让 ffmpeg 拿到 Invalid data。copy=强制直通（不探测，
       # 仅源 H.264 且不需缩放时用，失败自动回退转码）；auto 等同 transcode
       BRIDGE_VIDEO_MODE: ${BRIDGE_VIDEO_MODE:-transcode}
-      # 转码限帧（默认 0=不限，与旧版一致；出画后可设 15 省 CPU）
-      BRIDGE_FFMPEG_FPS: ${BRIDGE_FFMPEG_FPS:-0}
+      # 恒定帧率（默认 15：补帧填空洞，录像合并时长才对；设 0=不限帧旧行为）
+      BRIDGE_FFMPEG_FPS: ${BRIDGE_FFMPEG_FPS:-15}
       # 关键帧间隔（默认 30，与旧版一致；15fps 下设 15 可让每 1 秒一个 IDR，
       # 缩短 EasyNVR/监控墙接入时的首帧等待，代价是码率略高）
       BRIDGE_FFMPEG_GOP: ${BRIDGE_FFMPEG_GOP:-30}

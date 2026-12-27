@@ -14,11 +14,12 @@
 copy/转码先用 ffprobe 打开同一 FLV 地址探测，ffmpeg 再打开时云端
 返回无效数据（Invalid data found when processing input），推流起不来。
 旧版从不预探测、命令是已知可用的。所以现在：
-- 默认命令与旧版逐字一致（veryfast/crf20/音频 AAC 64k 重编码/不加
-  rw_timeout/不限帧），先保证能出画；看门狗只靠 stderr 解析+kill，
-  不改命令。
+- 默认命令以旧版为基（veryfast/crf20/音频 AAC 64k 重编码/不加
+  rw_timeout），v1.0.3 起默认到达时间戳 + 恒定 15fps 补帧（云端 PTS
+  跳变/压缩会让 NVR 合并录像快放丢段，预览却正常；BRIDGE_WALLCLOCK_TS=0
+  / BRIDGE_FFMPEG_FPS=0 可分别关）；看门狗靠 stderr 解析+kill。
 - 省 CPU 全部改 opt-in：BRIDGE_FFMPEG_PRESET=ultrafast、
-  BRIDGE_FFMPEG_FPS=15、BRIDGE_FFMPEG_GOP=15（关键帧间隔，默认 30）、
+  BRIDGE_FFMPEG_GOP=15（关键帧间隔，默认 30）、
   BRIDGE_FFMPEG_CRF=28 / BRIDGE_FFMPEG_MAXRATE=1200k / BRIDGE_FFMPEG_BUFSIZE=2400k（压码率减包量）、
   BRIDGE_AUDIO=copy/off、BRIDGE_VIDEO_MODE=copy（强制直通，不探测）、
   BRIDGE_FFMPEG_RW_TIMEOUT_US=15000000，逐项开、逐项验证。
@@ -365,9 +366,12 @@ class RTSPRelay:
         scale = os.getenv("BRIDGE_FFMPEG_SCALE", "1280:720").strip()
         if scale.lower() in ("none", "off", "0", "no"):
             scale = ""
-        # 限帧/音频直通默认关（旧版行为），opt-in：BRIDGE_FFMPEG_FPS=15、
-        # BRIDGE_AUDIO=copy/off；auto 等同 aac 重编码（不再探测源音频）
-        fps = _env_float("BRIDGE_FFMPEG_FPS", 0)
+        # 恒定帧率默认 15（v1.0.3）：云端 FLV 时间戳会跳变/压缩、帧会成串
+        # 到达或成段缺失，照源 PTS 推流时预览正常，但 NVR 按帧数合并录像
+        # 会快放/丢段。fps 滤镜按时间戳补帧填空洞、丢多余帧，输出 CFR，
+        # 帧数与真实时长对齐。显式 BRIDGE_FFMPEG_FPS=0 恢复不限帧旧行为。
+        # 音频直通 opt-in：BRIDGE_AUDIO=copy/off；auto 等同 aac 重编码。
+        fps = _env_float("BRIDGE_FFMPEG_FPS", 15)
         # 关键帧间隔（默认 30，与旧版一致）。老盒子/监控墙接入时等 IDR 出画，
         # 可设 BRIDGE_FFMPEG_GOP=15 让 15fps 下每 1 秒一个关键帧，缩短首帧等待。
         try:
@@ -407,8 +411,15 @@ class RTSPRelay:
                   f"{'（放大输入探测）' if self._robust_input else ''}")
 
         # 注意：不能加 -fflags nobuffer（HEVC 首个 IDR 参考帧问题，画面灰屏，见旧注释）。
-        # 默认与旧版命令逐字一致；rw_timeout 仅 opt-in 且安全模式下强制关
+        # rw_timeout 仅 opt-in 且安全模式下强制关。
+        # 时间戳改用本机到达时间（v1.0.3，BRIDGE_WALLCLOCK_TS=0 可关，安全
+        # 模式回退旧参数时也关）：云端 PTS 被压缩/跳变时，录像时长不再被
+        # 压短快放；配合下方 fps 滤镜补帧，停顿段也有帧占位不丢段。
+        wallclock = (not self._safe_mode
+                     and (os.getenv("BRIDGE_WALLCLOCK_TS", "1") or "1").strip() != "0")
         cmd = [_ffmpeg_bin(), "-flags", "low_delay"]
+        if wallclock:
+            cmd += ["-use_wallclock_as_timestamps", "1"]
         if RW_TIMEOUT_US > 0 and not self._safe_mode:
             cmd += ["-rw_timeout", str(RW_TIMEOUT_US)]
         if self._robust_input:
@@ -420,7 +431,10 @@ class RTSPRelay:
             # FLV(AVCC) -> RTSP 直通：生成 PTS、负时间戳归零，避免下游时间戳错乱；
             # 关键帧间隔沿用源流，下游加入时等下一个关键帧出画。
             cmd += ["-c:v", "copy", "-fflags", "+genpts",
-                    "-avoid_negative_ts", "make_zero"]
+                    "-avoid_negative_ts", "make_zero",
+                    # 直通不补帧：原样保留到达时间戳，别让 vsync 按猜测帧率
+                    # 复制/丢帧把时长改掉（录像合并快放的来源之一）
+                    "-fps_mode", "passthrough"]
         else:
             vf = []
             if scale:
@@ -429,6 +443,10 @@ class RTSPRelay:
                 vf.append(f"fps={fps:g}")
             if vf:
                 cmd += ["-vf", ",".join(vf)]
+            if fps > 0:
+                # 输出锁定恒定帧率：与 fps 滤镜一致，SPS/容器帧率写对，
+                # NVR 合并录像按此帧率算时长不会快放
+                cmd += ["-r", f"{fps:g}", "-fps_mode", "cfr"]
             cmd += ["-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
                     "-threads", threads,
                     "-crf", crf, "-maxrate", maxrate, "-bufsize", bufsize,
@@ -450,7 +468,7 @@ class RTSPRelay:
         """Fall back to MJPEG HTTP relay (video only, no audio)."""
         self.mjpeg_port_busy = _port_in_use(self.mjpeg_port)
         self.video_mode_used = "mjpeg"
-        fps = 0 if self._safe_mode else _env_float("BRIDGE_FFMPEG_FPS", 0)
+        fps = 0 if self._safe_mode else _env_float("BRIDGE_FFMPEG_FPS", 15)
         cmd = [_ffmpeg_bin(), "-re"]
         if RW_TIMEOUT_US > 0 and not self._safe_mode:
             cmd += ["-rw_timeout", str(RW_TIMEOUT_US)]

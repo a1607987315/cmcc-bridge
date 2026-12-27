@@ -361,7 +361,7 @@ if ($WebrtcPort -gt 0) { $env:BRIDGE_WEBRTC_PORT = "$WebrtcPort" }
 # 省 CPU 默认值（与 Docker 一致；已在环境变量里设过的不覆盖）
 if (-not $env:BRIDGE_VIDEO_MODE) { $env:BRIDGE_VIDEO_MODE = "transcode" }
 if (-not $env:BRIDGE_FFMPEG_PRESET) { $env:BRIDGE_FFMPEG_PRESET = "veryfast" }
-if (-not $env:BRIDGE_FFMPEG_FPS) { $env:BRIDGE_FFMPEG_FPS = "0" }
+if (-not $env:BRIDGE_FFMPEG_FPS) { $env:BRIDGE_FFMPEG_FPS = "15" }
 if (-not $env:BRIDGE_AUDIO) { $env:BRIDGE_AUDIO = "aac" }
 if (-not $env:BRIDGE_WATCHDOG_NO_FRAME_SEC) { $env:BRIDGE_WATCHDOG_NO_FRAME_SEC = "30" }
 # 状态页访问登录：可用 BRIDGE_WEB_USER / BRIDGE_WEB_PASSWORD 覆盖；

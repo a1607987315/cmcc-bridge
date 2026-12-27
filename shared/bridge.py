@@ -868,7 +868,7 @@ def _sync_workers():
     if not cameras:
         return
     selected = select_cameras(cameras)
-    by_mac = {mac: (idx, cam) for idx, cam in selected}
+    by_mac = {cam.mac_id: (idx, cam) for idx, cam in selected if cam.mac_id}
     stale = []
     for w in list(workers):
         hit = by_mac.get(w.cam.mac_id)
