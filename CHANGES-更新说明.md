@@ -1,5 +1,13 @@
 # cmcc-bridge 修复版更新说明（2026-12-20）
 
+## 2026-12-27 登录后推流未启动修复
+
+- 现象：状态页登录后显示已登录，但摄像头为 0 台，RTSP/HLS 返回 404，worker/ffmpeg 未启动。
+- 修复：已登录分支不再直接返回，会补启动 _start_streaming；状态检查发现已登录、有摄像头但无 worker 时也会自动补启动推流。
+- 修复：cache_writable 改为检查 token 缓存目录是否可写，不再以缓存文件是否存在误判。
+- 部署注意：Docker 代码烘焙在镜像中，更新后需 docker compose up -d --build --force-recreate；仅重启容器不会加载新代码。data 目录需对容器可写，token 缓存才能落盘。
+
+
 ## 这次修什么
 
 现象：token 还有效，但推流状态没了、监控不定时掉线且不自愈。
