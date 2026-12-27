@@ -1,5 +1,14 @@
 # cmcc-bridge 修复版更新说明（2026-12-20）
 
+## v1.0.5（2026-12-27）状态页选择软编/硬编（核显 QSV/VAAPI），失败自动回退
+
+- 状态页「基本信息」新增编码方式选择：软编 libx264（CPU 转码，默认，兼容最好）/ 硬编（核显全链路解码+缩放+编码：Windows 走 QSV，Linux/Docker 走 VAAPI），保存后自动重启全部推流生效（约几秒中断），选择保存到 token 缓存同目录 `encoder.txt`，重启不丢；优先级：状态页保存 > `BRIDGE_ENCODER` 环境变量 > 软编。每台摄像头卡片「推流」行显示实际编码器（libx264 / h264_qsv / h264_vaapi），方便切换前后对比资源占用（飞牛看容器 CPU%，Windows 看任务管理器 CPU 与 GPU 的 Video Encode）。
+- 硬编起不来（无核显/驱动缺失/Docker 没透传 `/dev/dri`/ffmpeg 立即退出或长时间无帧）时，每台自动回退软编继续出画（保留 15fps CFR/到达时间戳/GOP15 等现行参数），状态页顶部警告与卡片会标明已回退；排查后在状态页重新保存一次硬编即可重试。硬编码率与软编同口径（`BRIDGE_FFMPEG_MAXRATE/BUFSIZE`，默认 6M/12M），GOP/B 帧一致，每帧单 slice 为硬件编码器默认，MiBee 绿屏修复不回退。
+- Docker：镜像新增 Intel VAAPI 驱动（amd64：intel-media-va-driver + i965-va-driver）；`docker-compose.yml` 新增 `BRIDGE_ENCODER`（默认 soft）与注释掉的 `devices: /dev/dri:/dev/dri`——用硬编先取消注释透传核显，再 `docker compose up -d --build --force-recreate` 重建；宿主机无 `/dev/dri` 不要开。顺带删掉 compose 里重复的 `BRIDGE_FFMPEG_X264_PARAMS` 空值条目（它会覆盖 slices=1 默认值）。
+- 状态页手机端横向溢出修复（长地址/设备 ID 撑宽页面）；`start.ps1` 与 `docker/.env.example` 补状态页 admin 密码固定方法注释。
+- Windows：`start.ps1` 默认 `BRIDGE_ENCODER=soft`，状态页切硬编即走 QSV（需核显驱动正常、ffmpeg 带 h264_qsv）。
+- 部署注意：Docker 必须重建镜像才有新代码和驱动；Windows 覆盖 shared/ 后重新生成 exe 或直接跑源码。不要提交 .env、data/、encoder.txt 或任何凭据文件。
+
 ## v1.0.4（2026-12-27）NVR 录像兼容：绿屏 / 断连 abort / 时间轴空洞
 
 - 修复 MiBee NVR（蜂录）等纯 Go MP4 封装录像机回放/下载半屏绿块+马赛克：`-tune zerolatency` + 多线程默认每帧切 2 个 slice，纯 Go muxer + WebCodecs 解不全会丢色度平面。现默认 `BRIDGE_FFMPEG_X264_PARAMS=slices=1:sliced-threads=0`（每帧 1 slice）；已实测确认绿屏消失。旧录像文件已损坏，需删除后重新录制。

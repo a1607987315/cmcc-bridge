@@ -311,6 +311,76 @@ def _web_set_host_ip(raw):
                        "重启后仍用这个 IP（WebRTC ICE 候选重启桥接后跟上）"}
 
 
+# ── 编码方式（状态页可选择软编/硬编，保存后重启推流生效）──────
+# soft=libx264 软编（默认，CPU 转码）；hard=核显硬编全链路
+# （Windows 走 QSV，Linux/Docker 走 VAAPI，Docker 需透传 /dev/dri）。
+# 选择保存到 encoder.txt（token 缓存同目录，重启不丢）；
+# 优先级：状态页保存的选择 > BRIDGE_ENCODER 环境变量 > soft。
+# 硬编起不来时每台自动回退软编（见 rtsp_relay._note_hw_fail），
+# 状态页重新保存一次编码选择会清掉回退标记、重新尝试。
+_ENCODER_FILE = os.getenv("BRIDGE_ENCODER_FILE") or os.path.join(
+    os.path.dirname(_HOST_IP_FILE), "encoder.txt")
+_ENCODER_ALIASES = {"soft": "soft", "cpu": "soft", "libx264": "soft",
+                    "hard": "hard", "hw": "hard", "hardware": "hard",
+                    "gpu": "hard", "qsv": "hard", "vaapi": "hard"}
+
+
+def _resolve_encoder():
+    try:
+        with open(_ENCODER_FILE, "r", encoding="utf-8") as f:
+            saved = _ENCODER_ALIASES.get(f.read().strip().lower())
+        if saved:
+            return saved, "saved"
+    except Exception:
+        pass
+    env = _ENCODER_ALIASES.get((os.getenv("BRIDGE_ENCODER", "") or "").strip().lower())
+    if env:
+        return env, "env"
+    return "soft", "default"
+
+
+ENCODER, ENCODER_SOURCE = _resolve_encoder()
+os.environ["BRIDGE_ENCODER"] = ENCODER   # relay 每次启动 ffmpeg 时现读
+ENCODER_HW_LABEL = "QSV" if os.name == "nt" else "VAAPI"
+
+
+def _web_set_encoder(raw):
+    """状态页保存编码方式：落盘 + 改环境变量 + 清硬编回退标记 + 重启全部推流。"""
+    global ENCODER, ENCODER_SOURCE
+    enc = _ENCODER_ALIASES.get(str(raw or "").strip().lower())
+    if not enc:
+        return {"ok": False, "message": "编码方式只能选 soft（软编）或 hard（硬编）"}
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(_ENCODER_FILE)), exist_ok=True)
+        tmp = _ENCODER_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(enc + "\n")
+        os.replace(tmp, _ENCODER_FILE)
+    except Exception as e:
+        return {"ok": False, "message": f"保存编码方式失败（目录不可写？）: {e}"}
+    ENCODER, ENCODER_SOURCE = enc, "saved"
+    os.environ["BRIDGE_ENCODER"] = enc
+    label = "软编 libx264（CPU）" if enc == "soft" else f"硬编 {ENCODER_HW_LABEL}（核显）"
+    print(f"编码方式已切换为 {label}，重启全部推流生效")
+    def _restart_all():
+        for w in list(workers):
+            try:
+                w.relay.reset_encoder_fallback()
+                w.relay.stop()
+                w._next_retry_ts = 0.0
+                if logged_in:
+                    w.ensure_stream()
+            except Exception as e:
+                print(f"[{w.label}] 切换编码重启推流失败: {e}")
+    threading.Thread(target=_restart_all, daemon=True).start()
+    hint = ""
+    if enc == "hard" and os.name != "nt" and not os.path.exists(
+            os.getenv("BRIDGE_VAAPI_DEVICE", "") or "/dev/dri/renderD128"):
+        hint = "；注意：容器内没看到 /dev/dri/renderD128，Docker 需在 compose 里透传 /dev/dri 并重建容器，否则会自动回退软编"
+    return {"ok": True, "encoder": enc,
+            "message": f"已保存编码方式：{label}，正在重启推流（约几秒中断）{hint}"}
+
+
 def _warn_port_conflicts():
     """启动时检查 RTSP 端口：被别的程序占用 / MediaMTX 没监听，都打印明确提示（之后会自动降级 MJPEG，不会退出）。"""
     try:
@@ -1369,6 +1439,9 @@ def _web_state():
             if c.get("onvif_port_shifted"):
                 warnings.append(f"ONVIF 端口 {c['onvif_port_requested']} 被其它程序占用，第 {c['index'] + 1} 台「{c['name']}」已自动改用 "
                                 f"{c['onvif_port']}（EasyNVR 请按卡片显示的新端口填写）；想换起始端口可设 BRIDGE_ONVIF_PORT")
+            if c.get("encoder_fallback"):
+                warnings.append(f"第 {c['index'] + 1} 台「{c['name']}」{c['encoder_fallback']}"
+                                "（排查核显/驱动/Docker /dev/dri 透传后，在基本信息里重新保存硬编可重试）")
             if c.get("mjpeg_port_busy"):
                 warnings.append(f"MJPEG 降级端口 {c.get('mjpeg_port')} 被占用，降级推流可能失败；可设 BRIDGE_MJPEG_PORT 换一个起始端口")
     return {
@@ -1380,6 +1453,11 @@ def _web_state():
         "host_ip": HOST_IP,
         "host_ip_source": HOST_IP_SOURCE,
         "host_ip_candidates": host_ip_candidates(),
+        "encoder": ENCODER,
+        "encoder_source": ENCODER_SOURCE,
+        "encoder_hw_label": ENCODER_HW_LABEL,
+        "encoder_hw_device_ok": (None if os.name == "nt" else os.path.exists(
+            os.getenv("BRIDGE_VAAPI_DEVICE", "") or "/dev/dri/renderD128")),
         "rtsp_port": RTSP_PORT,
         "warnings": warnings,
         "uptime": max(0.0, time.time() - started_at),
@@ -1474,7 +1552,8 @@ if WEB_ENABLED:
         start_web_server_thread(
             "0.0.0.0", WEB_PORT, _web_state, lambda: list(LOG_LINES),
             display_host=HOST_IP, login_handler=_web_login, logout_handler=_web_logout,
-            host_ip_handler=_web_set_host_ip, web_auth=WEB_AUTH,
+            host_ip_handler=_web_set_host_ip, encoder_handler=_web_set_encoder,
+            web_auth=WEB_AUTH,
         )
         if WEB_AUTH.enabled:
             print(f"{_AUTH_NOTICE_TAG} 账号: {WEB_AUTH.user}（密码来源: {WEB_AUTH.password_source}）")

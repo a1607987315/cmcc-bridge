@@ -86,7 +86,7 @@ _PAGE = r"""<!DOCTYPE html>
     :root { --bg:#111827; --card:#1f2937; --text:#f3f4f6; --muted:#9ca3af; --line:#374151; }
   }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text);
+  body { margin:0; overflow-x:hidden; background:var(--bg); color:var(--text);
          font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }
   .wrap { max-width:1120px; margin:0 auto; padding:20px 16px 40px; }
   header { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
@@ -99,12 +99,12 @@ _PAGE = r"""<!DOCTYPE html>
   .dot { width:8px; height:8px; border-radius:50%; background:currentColor; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
   .card h2 { font-size:13px; margin:0 0 10px; color:var(--muted); font-weight:600; letter-spacing:.02em; }
-  .sgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:0 18px; }
+  .sgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:0 18px; }
   .row { display:flex; gap:8px; padding:4px 0; font-size:14px; line-height:1.5; align-items:flex-start; }
   .k { flex:0 0 96px; color:var(--muted); }
-  .v { flex:1; word-break:break-all; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  .v { flex:1; min-width:0; overflow-wrap:anywhere; word-break:break-all; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
   .v.big { font-size:14px; }
-  .camgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; margin-bottom:14px; }
+  .camgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr)); gap:14px; margin-bottom:14px; }
   .camgrid:empty { display:none; }
   .camhead { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }
   .camhead h2 { margin:0; font-size:15px; color:var(--text); font-weight:600; }
@@ -172,7 +172,16 @@ _PAGE = r"""<!DOCTYPE html>
       <div class="row"><span class="k">已运行</span><span class="v" id="uptime">-</span></div>
       <div class="row"><span class="k">启用摄像头</span><span class="v big" id="camCount">-</span></div>
       <div class="row"><span class="k">Token 缓存</span><span class="v big" id="tokSummary">-</span></div>
+      <div class="row"><span class="k">编码方式</span><span class="v big" id="encoderNow">-</span></div>
     </div>
+    <div class="ipbox">
+      <select id="encoderSelect" aria-label="选择编码方式">
+        <option value="soft">软编 libx264（CPU 转码，默认）</option>
+        <option value="hard">硬编（核显：Windows QSV / Docker VAAPI）</option>
+      </select>
+      <button id="encoderBtn" onclick="doSetEncoder()">保存编码</button>
+    </div>
+    <div class="hint" id="encoderMsg">软编吃 CPU、兼容最好；硬编让核显解码+缩放+编码，CPU 占用大幅下降、更省电，画质同码率略差。切换后自动重启全部推流（约几秒中断），选择保存后重启不丢。硬编起不来会自动回退软编并在下方警告/摄像头卡片标明，不会黑屏。Docker 硬编需先在 compose 里透传 /dev/dri 并重建容器。对比资源：飞牛看容器 CPU%，Windows 看任务管理器 CPU 与 GPU 的 Video Encode。</div>
     <div class="ipbox">
       <select id="hostIpSelect" aria-label="选择本机 IP"></select>
       <input id="hostIpManual" type="text" inputmode="decimal" placeholder="手动填 IP（可选，优先于下拉）">
@@ -264,7 +273,7 @@ function camCard(c, i){
     + '<div class="row"><span class="k">ONVIF 设备</span><span class="v"><span>' + esc(c.onvif_url || "-") + '</span>'
     + '<button class="copy" data-copy="' + esc(c.onvif_url || "") + '">复制</button></span></div>'
     + '<div class="row"><span class="k">网页预览</span><span class="v"><a href="' + esc(c.webrtc_url || "#") + '/" target="_blank" rel="noopener">WebRTC 播放页</a> ｜ <a href="' + esc(c.hls_url || "#") + '/index.m3u8" target="_blank" rel="noopener">HLS 地址</a>（HLS 需 VLC 或浏览器插件，Chrome/Edge 自带播放器请用 WebRTC）</span></div>'
-    + '<div class="row"><span class="k">推流</span><span class="v">' + esc(mode) + ' ｜ ffmpeg ' + (alive ? "运行中" : "未运行") + ' ｜ 云台 ' + ptz + '</span></div>'
+    + '<div class="row"><span class="k">推流</span><span class="v">' + esc(mode) + ' ｜ ffmpeg ' + (alive ? "运行中" : "未运行") + ' ｜ 编码 ' + esc(c.encoder_used || "-") + (c.encoder_fallback ? '（<span class="warn">硬编已回退软编</span>）' : "") + ' ｜ 云台 ' + ptz + '</span></div>'
     + '<div class="row"><span class="k">最近取流</span><span class="v">' + (c.last_live_ok_ts ? fmtTime(c.last_live_ok_ts) : "尚未成功") + '</span></div>'
     + '<div class="row"><span class="k">最近帧</span><span class="v">' + (c.last_frame_ts ? fmtTime(c.last_frame_ts) + (c.frame_age_sec != null ? "（" + Math.round(c.frame_age_sec) + " 秒前）" : "") : "尚无帧") + ' ｜ 视频模式 ' + esc(c.video_mode || "-") + (c.source_codec ? "（源 " + esc(c.source_codec) + "）" : "") + '</span></div>'
     + '<div class="row"><span class="k">自愈统计</span><span class="v">ffmpeg 重启 ' + esc(c.ffmpeg_restart_count ?? 0) + ' 次 ｜ 看门狗 kill ' + esc(c.watchdog_kills ?? 0) + ' 次 ｜ 保活返回码 ' + esc(c.last_keepalive_code || "-") + (c.keepalive_fail_streak ? '（连续失败 ' + esc(c.keepalive_fail_streak) + ' 次）' : "") + '</span></div>'
@@ -325,6 +334,7 @@ function render(d){
   const srcTxt = {saved:"（已保存选择）", env:"（环境变量）", auto:"（自动识别）"}[d.host_ip_source] || "";
   $("hostIp").textContent = (d.host_ip || "-") + srcTxt;
   renderHostIpOptions(d);
+  renderEncoder(d);
   $("uptime").textContent = fmtDur(d.uptime || 0);
   $("camCount").textContent = cams.length ? (cams.length + " 台") : "0 台";
 
@@ -375,6 +385,38 @@ function renderHostIpOptions(d){
   });
   sel.innerHTML = html;
   sel.value = (d.host_ip_source === "saved" && cur) ? cur : "auto";
+}
+let lastEncoderSig = "";
+function renderEncoder(d){
+  const enc = d.encoder || "soft";
+  const hw = d.encoder_hw_label || "";
+  const sig = JSON.stringify([enc, d.encoder_source, hw, d.encoder_hw_device_ok]);
+  const src = {saved:"（已保存选择）", env:"（环境变量）", default:"（默认）"}[d.encoder_source] || "";
+  $("encoderNow").textContent = (enc === "hard" ? ("硬编 " + hw + "（核显）") : "软编 libx264（CPU）") + src
+    + (enc === "hard" && d.encoder_hw_device_ok === false ? " ⚠ 容器内无 /dev/dri" : "");
+  if (sig === lastEncoderSig) return;   // 刷新不重建，避免冲掉用户正在选的值
+  lastEncoderSig = sig;
+  $("encoderSelect").value = enc;
+}
+async function doSetEncoder(){
+  const enc = $("encoderSelect").value;
+  const btn = $("encoderBtn"), msg = $("encoderMsg");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/encoder", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({encoder: enc})
+    });
+    const d = await r.json();
+    msg.textContent = d.message || (d.ok ? "已保存" : "保存失败");
+    msg.className = "hint " + (d.ok ? "ok" : "err");
+    if (d.ok) { lastEncoderSig = ""; lastCamSig = ""; toast("编码方式已切换，推流重启中"); }
+  } catch(e) {
+    msg.textContent = "请求失败：" + e; msg.className = "hint err";
+  }
+  btn.disabled = false;
+  tick();
 }
 async function doSetHostIp(){
   const manual = $("hostIpManual").value.trim();
@@ -586,7 +628,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/auth/logout":
             self._handle_auth_logout()
-        elif path in ("/api/login", "/api/logout", "/api/host-ip"):
+        elif path in ("/api/login", "/api/logout", "/api/host-ip", "/api/encoder"):
             self._handle_bridge_api(path, payload)
         else:
             self.send_response(404)
@@ -620,7 +662,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle_bridge_api(self, path, payload):
         key = {"login": "login_handler", "logout": "logout_handler",
-               "host-ip": "host_ip_handler"}[path.rsplit("/", 1)[-1]]
+               "host-ip": "host_ip_handler",
+               "encoder": "encoder_handler"}[path.rsplit("/", 1)[-1]]
         handler = getattr(self.server, key, None)
         if handler is None:
             result = {"ok": False, "message": "当前未启用该操作"}
@@ -630,6 +673,8 @@ class _Handler(BaseHTTPRequestHandler):
                     result = handler(payload.get("phone", ""), payload.get("password", ""))
                 elif path == "/api/host-ip":
                     result = handler(payload.get("ip", ""))
+                elif path == "/api/encoder":
+                    result = handler(payload.get("encoder", ""))
                 else:
                     result = handler()
             except Exception as e:
@@ -638,7 +683,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_host=None,
-                     login_handler=None, logout_handler=None, host_ip_handler=None, web_auth=None):
+                     login_handler=None, logout_handler=None, host_ip_handler=None,
+                     encoder_handler=None, web_auth=None):
     """启动状态网页服务；端口被占用时自动尝试 port-1 ... port-max_fallback。"""
     actual = int(port)
     shown = display_host or (host if host not in ("0.0.0.0", "", None) else "127.0.0.1")
@@ -650,6 +696,7 @@ def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_h
             srv.login_handler = login_handler
             srv.logout_handler = logout_handler
             srv.host_ip_handler = host_ip_handler
+            srv.encoder_handler = encoder_handler
             srv.web_auth = web_auth
             mode = "需登录" if (web_auth and web_auth.enabled) else "免登录"
             print(f"状态页: http://{shown}:{actual}/ （{mode}；浏览器打开可看地址、token、推流和日志）")
@@ -664,11 +711,11 @@ def start_web_server(host, port, get_state, get_logs, max_fallback=10, display_h
 
 def start_web_server_thread(host, port, get_state, get_logs, display_host=None,
                             login_handler=None, logout_handler=None, host_ip_handler=None,
-                            web_auth=None):
+                            encoder_handler=None, web_auth=None):
     t = threading.Thread(
         target=start_web_server,
         args=(host, port, get_state, get_logs, 10, display_host,
-              login_handler, logout_handler, host_ip_handler, web_auth),
+              login_handler, logout_handler, host_ip_handler, encoder_handler, web_auth),
         daemon=True,
     )
     t.start()

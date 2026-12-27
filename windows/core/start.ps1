@@ -15,6 +15,12 @@
 
 $ErrorActionPreference = "Stop"
 
+# 状态页登录密码（admin 账号）固定方法：
+# 把下一行开头的 # 去掉，把 your-password 改成你自己的密码，保存后重启桥接生效。
+# 例：$env:BRIDGE_WEB_PASSWORD = "123456"
+# 不改（保持注释）则首次启动自动生成随机密码，保存在 windows\runtime\web_password.txt
+# $env:BRIDGE_WEB_PASSWORD = "your-password"
+
 # 让 PowerShell 用 UTF-8 解码外部程序（Python/bridge.py）的输出。
 # 否则 bridge.py 的中文 print 会以 UTF-8 字节输出、被按系统 GBK 解码成乱码（如"鍚姩妗ユ帴"）。
 # 面板用 *>&1 | Out-File 捕获输出时尤其需要这一行。
@@ -360,6 +366,10 @@ if ($WebrtcPort -gt 0) { $env:BRIDGE_WEBRTC_PORT = "$WebrtcPort" }
 # 改成 Start-Process 独立进程，bridge 通过 BRIDGE_LOG_FILE 自己把日志写文件，面板定时读该文件显示。
 # 省 CPU 默认值（与 Docker 一致；已在环境变量里设过的不覆盖）
 if (-not $env:BRIDGE_VIDEO_MODE) { $env:BRIDGE_VIDEO_MODE = "transcode" }
+# 编码方式默认软编 libx264；状态页可切硬编（核显 QSV，解码+缩放+编码全走核显，
+# CPU 大幅下降，保存后重启不丢、优先于这里）；硬编起不来自动回退软编。
+# 也可预设 $env:BRIDGE_ENCODER = "hard" 让首次启动就用硬编。
+if (-not $env:BRIDGE_ENCODER) { $env:BRIDGE_ENCODER = "soft" }
 if (-not $env:BRIDGE_FFMPEG_PRESET) { $env:BRIDGE_FFMPEG_PRESET = "veryfast" }
 if (-not $env:BRIDGE_FFMPEG_FPS) { $env:BRIDGE_FFMPEG_FPS = "15" }
 if (-not $env:BRIDGE_AUDIO) { $env:BRIDGE_AUDIO = "aac" }

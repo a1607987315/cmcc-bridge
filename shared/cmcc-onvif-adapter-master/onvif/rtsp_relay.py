@@ -47,6 +47,19 @@ def _ffprobe_bin():
     return os.getenv("BRIDGE_FFPROBE") or "ffprobe"
 
 
+def requested_encoder():
+    """状态页/环境变量选的编码方式：soft=libx264 软编（默认），
+    hard=核显硬编（Windows 走 QSV，Linux/Docker 走 VAAPI）；
+    也可直接写 qsv / vaapi 强制指定。每次启动 ffmpeg 时现读环境变量，
+    状态页切换后重启推流即生效，不用重启桥接进程。"""
+    v = (os.getenv("BRIDGE_ENCODER", "soft") or "soft").strip().lower()
+    if v in ("hard", "hw", "hardware", "gpu"):
+        return "qsv" if os.name == "nt" else "vaapi"
+    if v in ("qsv", "vaapi"):
+        return v
+    return "soft"
+
+
 def _env_float(name, default):
     try:
         return float(os.getenv(name, "") or default)
@@ -164,6 +177,9 @@ class RTSPRelay:
         self._stderr_lines = collections.deque(maxlen=50)
         self._safe_mode = False        # 快速退出后回退旧版参数（关掉 opt-in 优化项）
         self._robust_input = False     # 再失败：放大 probesize/analyzeduration
+        self.encoder_used = ""         # 最近一次实际编码器：libx264 / h264_qsv / h264_vaapi / copy
+        self._hw_failed = False        # 硬编无帧失败过：本台自动回退软编，直到状态页重新选择
+        self.encoder_fallback = ""     # 硬编回退原因（给状态页显示，空=没回退）
         self.last_ffmpeg_error = ""    # 最近一次 ffmpeg 关键错误行（脱敏）
         self._stderr_head = []         # 本次运行 stderr 前 20 行（输入探测段）
         self._last_cmd = ""            # 本次 ffmpeg 完整命令（脱敏）
@@ -196,6 +212,8 @@ class RTSPRelay:
                     print(f"[relay:{self.rtsp_path}] {self.last_exit_info}")
                     if self.video_mode_used == "copy":
                         self._force_transcode = True
+                    if self.encoder_used in ("h264_qsv", "h264_vaapi") and not self.last_frame_ts:
+                        self._note_hw_fail("硬编启动后长时间无帧")
                     try:
                         p.kill()
                     except Exception:
@@ -227,6 +245,9 @@ class RTSPRelay:
             "ffmpeg_last_line": self._stderr_lines[-1] if self._stderr_lines else "",
             "ffmpeg_error": self.last_ffmpeg_error,
             "ffmpeg_cmd": self._last_cmd,
+            "encoder_used": self.encoder_used,
+            "encoder_requested": requested_encoder(),
+            "encoder_fallback": self.encoder_fallback,
             "safe_mode": self._safe_mode,
             "robust_input": self._robust_input,
         }
@@ -253,8 +274,25 @@ class RTSPRelay:
             self.last_exit_info = f"ffmpeg 启动后立即退出（code={proc.returncode}）"
             if self.video_mode_used == "copy":
                 self._force_transcode = True
-            self._note_fast_fail()
+            if self.encoder_used in ("h264_qsv", "h264_vaapi"):
+                self._note_hw_fail(f"硬编 ffmpeg 立即退出（code={proc.returncode}）")
+            else:
+                self._note_fast_fail()
         return ok
+
+    def _note_hw_fail(self, reason):
+        """硬编起不来/无帧：标记回退软编（保留 CFR/时间戳等现行参数，
+        不进 safe_mode 旧参数），下次监控重启自动用 libx264。
+        状态页重新保存编码选择时会清掉标记，可再次尝试硬编。"""
+        if not self._hw_failed:
+            print(f"[relay:{self.rtsp_path}] {reason}，自动回退软编 libx264"
+                  "（核显/驱动/容器 /dev/dri 透传问题排查后，在状态页重新保存硬编可重试）")
+        self._hw_failed = True
+        self.encoder_fallback = reason + "，已自动回退软编"
+
+    def reset_encoder_fallback(self):
+        self._hw_failed = False
+        self.encoder_fallback = ""
 
     def _note_fast_fail(self):
         """快速无帧退出逐级回退：先关 opt-in 优化回旧版参数，再放大输入探测。"""
@@ -310,8 +348,12 @@ class RTSPRelay:
             print(f"[relay:{self.rtsp_path}] stderr 最后几行：")
             for ln in tail:
                 print(f"[relay:{self.rtsp_path}]   ffmpeg: {ln}")
-            if run_sec < 15 and not self.last_frame_ts:
-                self._note_fast_fail()
+            if run_sec < 15 and not self.last_frame_ts and self._proc is proc:
+                # _proc 已换新进程说明是状态页切换编码主动停的旧进程，不算失败
+                if self.encoder_used in ("h264_qsv", "h264_vaapi"):
+                    self._note_hw_fail(f"硬编 ffmpeg 快速退出（code={proc.returncode}）")
+                else:
+                    self._note_fast_fail()
             if self.video_mode_used == "copy":
                 self._force_transcode = True
 
@@ -417,7 +459,22 @@ class RTSPRelay:
         # 压短快放；配合下方 fps 滤镜补帧，停顿段也有帧占位不丢段。
         wallclock = (not self._safe_mode
                      and (os.getenv("BRIDGE_WALLCLOCK_TS", "1") or "1").strip() != "0")
+        # 编码方式：soft=libx264；hard 按平台 QSV(Windows)/VAAPI(Linux,Docker)。
+        # 硬编走全链路（核显解码 HEVC + 缩放 + 编码），CPU 只剩拉流/音频/调度；
+        # 本台硬编失败过（_hw_failed）或回退安全参数时用软编，保证先出画。
+        enc = requested_encoder()
+        hw = enc if (enc in ("qsv", "vaapi") and mode != "copy"
+                     and not self._hw_failed and not self._safe_mode) else ""
+        if enc in ("qsv", "vaapi") and mode != "copy" and self._hw_failed:
+            print(f"[relay:{self.rtsp_path}] 硬编此前失败，本次用软编 libx264（状态页重新保存硬编可重试）")
         cmd = [_ffmpeg_bin(), "-flags", "low_delay"]
+        if hw == "vaapi":
+            va_dev = (os.getenv("BRIDGE_VAAPI_DEVICE", "") or "/dev/dri/renderD128").strip()
+            cmd += ["-init_hw_device", f"vaapi=va:{va_dev}",
+                    "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
+                    "-hwaccel_device", "va"]
+        elif hw == "qsv":
+            cmd += ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
         if wallclock:
             cmd += ["-use_wallclock_as_timestamps", "1"]
         if RW_TIMEOUT_US > 0 and not self._safe_mode:
@@ -427,6 +484,8 @@ class RTSPRelay:
         cmd += ["-i", flv_url, "-map", "0:v:0"]
         if audio_mode != "off":
             cmd += ["-map", "0:a:0?"]
+        self.encoder_used = "copy" if mode == "copy" else (
+            f"h264_{hw}" if hw else "libx264")
         if mode == "copy":
             # FLV(AVCC) -> RTSP 直通：生成 PTS、负时间戳归零，避免下游时间戳错乱；
             # 关键帧间隔沿用源流，下游加入时等下一个关键帧出画。
@@ -435,6 +494,31 @@ class RTSPRelay:
                     # 直通不补帧：原样保留到达时间戳，别让 vsync 按猜测帧率
                     # 复制/丢帧把时长改掉（录像合并快放的来源之一）
                     "-fps_mode", "passthrough"]
+        elif hw:
+            # 核显缩放（scale_qsv/scale_vaapi）；fps 滤镜不支持硬件帧，
+            # 恒定帧率靠下方 -r + -fps_mode cfr 在编码前补/丢帧实现。
+            w_h = scale.split(":") if scale and ":" in scale else []
+            if hw == "qsv":
+                vf = f"scale_qsv=w={w_h[0]}:h={w_h[1]}" if len(w_h) == 2 else "scale_qsv=format=nv12"
+            else:
+                vf = (f"scale_vaapi=w={w_h[0]}:h={w_h[1]}:format=nv12"
+                      if len(w_h) == 2 else "scale_vaapi=format=nv12")
+            cmd += ["-vf", vf]
+            if fps > 0:
+                cmd += ["-r", f"{fps:g}", "-fps_mode", "cfr"]
+            # 硬编没有 CRF：用码率上限控制（与软编 maxrate/bufsize 同口径，
+            # 方便状态页切换对比资源与画质）；GOP/B 帧与软编一致，
+            # 每帧单 slice 是硬件编码器默认行为，MiBee 绿屏问题不复现。
+            cmd += ["-c:v", f"h264_{hw}",
+                    "-b:v", maxrate, "-maxrate", maxrate, "-bufsize", bufsize,
+                    "-g", str(gop), "-bf", "0"]
+            if hw == "qsv":
+                qsv_preset = preset if preset in (
+                    "veryfast", "faster", "fast", "medium", "slow") else "veryfast"
+                cmd += ["-preset", qsv_preset, "-async_depth", "1",
+                        "-forced_idr", "1"]
+            else:
+                cmd += ["-async_depth", "1", "-idr_interval", "0"]
         else:
             vf = []
             if scale:
@@ -468,6 +552,7 @@ class RTSPRelay:
         """Fall back to MJPEG HTTP relay (video only, no audio)."""
         self.mjpeg_port_busy = _port_in_use(self.mjpeg_port)
         self.video_mode_used = "mjpeg"
+        self.encoder_used = "mjpeg"
         fps = 0 if self._safe_mode else _env_float("BRIDGE_FFMPEG_FPS", 15)
         cmd = [_ffmpeg_bin(), "-re"]
         if RW_TIMEOUT_US > 0 and not self._safe_mode:

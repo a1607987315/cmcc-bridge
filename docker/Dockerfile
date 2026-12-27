@@ -38,6 +38,10 @@ RUN set -eu; \
         done; \
     fi; \
     apt-get install -y --no-install-recommends ffmpeg curl ca-certificates; \
+    if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        apt-get install -y --no-install-recommends intel-media-va-driver i965-va-driver vainfo || \
+        apt-get install -y --no-install-recommends intel-media-va-driver vainfo || true; \
+    fi; \
     rm -rf /var/lib/apt/lists/*
 
 # 2) Python 依赖：PyPI 源逐个尝试，直到 requests 安装成功

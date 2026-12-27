@@ -66,6 +66,13 @@ services:
       # ffprobe 先打开地址会让 ffmpeg 拿到 Invalid data。copy=强制直通（不探测，
       # 仅源 H.264 且不需缩放时用，失败自动回退转码）；auto 等同 transcode
       BRIDGE_VIDEO_MODE: ${BRIDGE_VIDEO_MODE:-transcode}
+      # 编码方式：soft=libx264 软编（默认，CPU 转码）；hard=核显硬编 VAAPI
+      # （解码+缩放+编码全走核显，CPU 大幅下降）。也可在状态页「基本信息」
+      # 里切换（保存后优先于这里、重启不丢）；硬编起不来自动回退软编。
+      # 用 hard 必须先取消下方 devices 的注释透传 /dev/dri 并重建容器。
+      BRIDGE_ENCODER: ${BRIDGE_ENCODER:-soft}
+      # VAAPI 设备（默认 /dev/dri/renderD128，一般不用改）
+      BRIDGE_VAAPI_DEVICE: ${BRIDGE_VAAPI_DEVICE:-/dev/dri/renderD128}
       # 恒定帧率（默认 15：补帧填空洞，录像合并时长才对；设 0=不限帧旧行为）
       BRIDGE_FFMPEG_FPS: ${BRIDGE_FFMPEG_FPS:-15}
       # 关键帧间隔（默认 15，15fps 下每 1 秒一个 IDR，NVR 断流重连后最多等 1 秒恢复录像，
@@ -77,15 +84,18 @@ services:
       BRIDGE_FFMPEG_CRF: ${BRIDGE_FFMPEG_CRF:-20}
       BRIDGE_FFMPEG_MAXRATE: ${BRIDGE_FFMPEG_MAXRATE:-6M}
       BRIDGE_FFMPEG_BUFSIZE: ${BRIDGE_FFMPEG_BUFSIZE:-12M}
-      # 额外 x264 参数（默认空）。zerolatency+多线程会切成 2 slices/帧，老盒子硬解
-      # 可能只出关键帧/1fps，可设 slices=1:sliced-threads=0
-      BRIDGE_FFMPEG_X264_PARAMS: ${BRIDGE_FFMPEG_X264_PARAMS:-}
       # 音频：默认 aac 重编码（旧版）；copy=直通、off=丢弃（出画后逐项开）
       BRIDGE_AUDIO: ${BRIDGE_AUDIO:-aac}
       # 无帧看门狗秒数：ffmpeg 进程在但超过此秒数无新帧就 kill 自动重取流
       BRIDGE_WATCHDOG_NO_FRAME_SEC: ${BRIDGE_WATCHDOG_NO_FRAME_SEC:-30}
     # 可选：限制容器最大内存（需要时取消注释）
     # mem_limit: 512m
+    # 硬编（VAAPI）需要把核显透传进容器：取消下面两行注释后
+    # docker compose up -d --build --force-recreate 重建。
+    # 宿主机没有 /dev/dri（无核显/ARM）时不要开，开了容器起不来；
+    # 只用软编也不要开。状态页切硬编前先确认这里已透传。
+    # devices:
+    #   - /dev/dri:/dev/dri
     volumes:
       # token 缓存目录（挂目录不要挂单文件：宿主文件不存在时 Docker 会把
       # token_cache.json 建成目录，缓存永远写不进去、重启就丢登录态）
