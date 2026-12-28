@@ -100,11 +100,11 @@ if not isinstance(sys.stdout, _LogTee):
 if not isinstance(sys.stderr, _LogTee):
     sys.stderr = _LogTee(sys.stderr)
 
-BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))   # shared/：代码与模块目录
+BRIDGE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))  # PyInstaller 单 exe 时以 exe 所在目录为准   # shared/：代码与模块目录
 # 运行目录：token_cache.json、ffmpeg.exe 等（Windows 为 windows/，Docker 为 /app）
 RUN_DIR = os.getenv("CMCC_RUN_DIR") or BRIDGE_DIR
 # 让项目模块能用裸命令调用 ffmpeg.exe / ffprobe
-for _p in (RUN_DIR, BRIDGE_DIR):
+for _p in (RUN_DIR, BRIDGE_DIR, getattr(sys, "_MEIPASS", BRIDGE_DIR)):
     if _p not in os.environ.get("PATH", "").split(os.pathsep):
         os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
 
