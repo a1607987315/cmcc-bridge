@@ -1,5 +1,10 @@
 # cmcc-bridge 修复版更新说明（2026-12-20）
 
+## v1.0.6（2026-12-28）文档加致谢
+
+- 使用说明末尾新增致谢，注明本项目部分基于 [LinuxSuRen/cmcc-onvif-adapter](https://github.com/LinuxSuRen/cmcc-onvif-adapter)，其余为本项目自行开发，感谢原作者的开源工作。
+ 
+
 ## v1.0.5（2026-12-27）状态页选择软编/硬编（核显 QSV/VAAPI），失败自动回退
 
 - 状态页「基本信息」新增编码方式选择：软编 libx264（CPU 转码，默认，兼容最好）/ 硬编（核显全链路解码+缩放+编码：Windows 走 QSV，Linux/Docker 走 VAAPI），保存后自动重启全部推流生效（约几秒中断），选择保存到 token 缓存同目录 `encoder.txt`，重启不丢；优先级：状态页保存 > `BRIDGE_ENCODER` 环境变量 > 软编。每台摄像头卡片「推流」行显示实际编码器（libx264 / h264_qsv / h264_vaapi），方便切换前后对比资源占用（飞牛看容器 CPU%，Windows 看任务管理器 CPU 与 GPU 的 Video Encode）。
