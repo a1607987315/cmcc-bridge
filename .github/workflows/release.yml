@@ -45,39 +45,41 @@ jobs:
             PIP_TRUSTED_HOST=pypi.org
 
   windows:
-    name: Build Windows exe
+    name: Build Windows single exe (PyInstaller)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build control-panel.exe
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python dependencies
+        run: pip install "requests>=2.28" pyinstaller
+      - name: Download ffmpeg and mediamtx (bundled into exe)
         shell: pwsh
         run: |
-          $csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework64" -Recurse -Filter csc.exe | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $csc) { throw "csc.exe not found" }
-          & $csc /nologo /target:winexe /out:windows\control-panel.exe /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Management.dll windows\core\control-panel.cs
+          New-Item -ItemType Directory -Force tools | Out-Null
+          Invoke-WebRequest "https://github.com/bluenviron/mediamtx/releases/download/v1.9.3/mediamtx_v1.9.3_windows_amd64.zip" -OutFile mediamtx.zip
+          Expand-Archive mediamtx.zip -DestinationPath tools -Force
+          Invoke-WebRequest "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+          Copy-Item (Get-ChildItem ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName tools\ffmpeg.exe
+          Copy-Item (Get-ChildItem ffmpeg-extract -Recurse -Filter ffprobe.exe | Select-Object -First 1).FullName tools\ffprobe.exe
+          Get-ChildItem tools
+      - name: Build cmcc-bridge.exe (onefile, all dependencies bundled)
+        shell: pwsh
+        run: |
+          pyinstaller --onefile --console --name cmcc-bridge --paths shared\cmcc-onvif-adapter-master --add-data "shared\cmcc-onvif-adapter-master;cmcc-onvif-adapter-master" --add-binary "tools\ffmpeg.exe;." --add-binary "tools\ffprobe.exe;." --add-binary "tools\mediamtx.exe;." --hidden-import auth --hidden-import stream --hidden-import reliability --hidden-import ptz --hidden-import onvif --hidden-import webui --hidden-import webauth shared\bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Package Windows zip
-        shell: pwsh
-        run: |
-          $tag = "${{ github.event.release.tag_name }}"
-          if (-not $tag) { $tag = "dev" }
-          $stage = "dist\cmcc-bridge-windows-$tag"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item -Recurse windows "$stage\windows"
-          Copy-Item -Recurse shared "$stage\shared"
-          Copy-Item "使用说明.md" $stage
-          Copy-Item "CHANGES-更新说明.md" $stage
-          Compress-Archive -Path "$stage\*" -DestinationPath "dist\cmcc-bridge-windows-$tag.zip" -Force
-          Copy-Item windows\control-panel.exe "dist\control-panel.exe"
-      - name: Upload to Release
+          Get-Item dist\cmcc-bridge.exe
+      - name: Upload exe to Release
         if: github.event_name == 'release'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "dist\cmcc-bridge-windows-${{ github.event.release.tag_name }}.zip" "dist\control-panel.exe" --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" "dist\cmcc-bridge.exe" --clobber
       - name: Upload artifact (manual run)
         if: github.event_name != 'release'
         uses: actions/upload-artifact@v4
         with:
-          name: cmcc-bridge-windows
-          path: dist/*
+          name: cmcc-bridge-windows-exe
+          path: dist/cmcc-bridge.exe
