@@ -1,5 +1,7 @@
 # cmcc-bridge 修复版更新说明（2026-12-20）
 
+## v1.0.7（2026-12-28）Windows 单 exe 全打包
+- CI：Release 时 PyInstaller 把 bridge.py 及全部依赖（含 ffmpeg/mediamtx）全打包成单个 `cmcc-bridge.exe` 附到 Release；Docker 镜像自动构建并推送 GHCR。
 ## v1.0.6（2026-12-28）文档加致谢
 
 - 使用说明末尾新增致谢，注明本项目部分基于 [LinuxSuRen/cmcc-onvif-adapter](https://github.com/LinuxSuRen/cmcc-onvif-adapter)，其余为本项目自行开发，感谢原作者的开源工作。
